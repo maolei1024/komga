@@ -6,6 +6,7 @@ import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
 import org.springframework.stereotype.Service
 import org.springframework.web.reactive.function.client.WebClient
+import org.springframework.web.reactive.function.client.WebClientResponseException
 import java.net.URI
 import java.time.Duration
 
@@ -16,6 +17,10 @@ class MetadataEnrichmentAiClient(
   private val settings: MetadataEnrichmentSettingsProvider,
   private val webClientBuilder: WebClient.Builder,
 ) {
+  class HttpFailure(
+    val status: Int,
+  ) : IllegalStateException("AI title request failed (HTTP $status)")
+
   fun translate(summary: String): String? {
     if (summary.isBlank()) return null
     check(settings.aiEnabled && settings.aiConfigured) { "AI title processing is not configured and enabled" }
@@ -44,22 +49,30 @@ class MetadataEnrichmentAiClient(
                   ),
                 "temperature" to 0.2,
                 "top_p" to 0.7,
-                "max_tokens" to 256,
+                // Some models count reasoning against the same budget as the visible title.
+                "max_tokens" to 4096,
                 "stream" to false,
               ),
             ).retrieve()
             .bodyToMono(JsonNode::class.java)
             .block(Duration.ofSeconds(settings.aiTimeoutSeconds.toLong()))
+        val choice = response?.path("choices")?.path(0) ?: error("Missing AI response")
+        val finish = choice.path("finish_reason").asText("")
+        check(finish.isBlank() || finish == "stop") { "AI response did not finish normally" }
+        // NullNode.asText() produces the literal string "null", which would overwrite both titles.
         val content =
-          response
-            ?.path("choices")
-            ?.path(0)
-            ?.path("message")
-            ?.path("content")
-            ?.asText()
+          choice
+            .path("message")
+            .path("content")
+            .textValue()
             .orEmpty()
         return parseTitle(content) ?: error("AI response did not contain a valid single-line title")
       } catch (e: Exception) {
+        if (e is WebClientResponseException) {
+          val status = e.statusCode.value()
+          // Retrying the same credentials cannot resolve an access denial.
+          if (status == 401 || status == 403 || attempt == settings.aiMaxRetries) throw HttpFailure(status)
+        }
         lastError = e
         logger.warn { "AI title request attempt ${attempt + 1}/${settings.aiMaxRetries + 1} failed: ${sanitize(e.message.orEmpty())}" }
         if (attempt < settings.aiMaxRetries) Thread.sleep(minOf(1L shl attempt, 10L) * 1000L)
@@ -71,7 +84,7 @@ class MetadataEnrichmentAiClient(
   internal fun parseTitle(content: String): String? {
     var value = content.trim()
     val marked = Regex("AAAA(.*?)BBBB", RegexOption.DOT_MATCHES_ALL).findAll(value).map { it.groupValues[1].trim() }.maxByOrNull { it.length }
-    if (marked != null) return marked.takeIf { it.isNotBlank() && it.length <= 255 }
+    if (marked != null) value = marked
     if (value.contains("AAAA") || value.contains("BBBB")) return null
     if (value.startsWith("```") && value.endsWith("```"))
       value =
@@ -86,7 +99,7 @@ class MetadataEnrichmentAiClient(
     var title = lines.single()
     val quotes = setOf('"' to '"', '\'' to '\'', '“' to '”', '「' to '」', '『' to '』')
     if (title.length >= 2 && (title.first() to title.last()) in quotes) title = title.substring(1, title.length - 1).trim()
-    if (title.isBlank() || title.length > 255 || REFUSAL.containsMatchIn(title)) return null
+    if (title.isBlank() || title.equals("null", true) || title.length > 255 || REFUSAL.containsMatchIn(title)) return null
     if (title.startsWith("翻译结果") || title.startsWith("译名") || title.startsWith("标题翻译")) return null
     return title
   }

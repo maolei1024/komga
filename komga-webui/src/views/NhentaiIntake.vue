@@ -19,13 +19,25 @@
     </v-tabs>
 
     <section v-show="tab === 0">
-      <form class="search-bar" @submit.prevent="search(1, true)">
+      <form ref="searchBar" class="search-bar" @submit.prevent="search(1, true)">
         <v-text-field v-model="query" dense outlined clearable hide-details placeholder="关键词、作品 ID 或链接" aria-label="搜索作品" maxlength="500"/>
         <v-select v-model="sort" dense outlined hide-details aria-label="排序" :items="sorts" @change="search(1, true)"/>
         <v-btn type="submit" color="primary" depressed height="40" :disabled="!canSearch" :loading="searching">
           <v-icon left small>mdi-magnify</v-icon>搜索
         </v-btn>
       </form>
+      <div v-if="searching" class="mt-4">
+        <v-progress-linear indeterminate rounded/>
+        <div class="d-flex align-center mt-2">
+          <div class="text-caption" role="status">
+            <span v-if="retryAt">来源请求限流，将于 {{ time(retryAt) }} 继续筛选</span>
+            <span v-else>正在筛选第 {{ targetPage }} 页新作</span>
+            <span v-if="scanned"> · 已检查 {{ scanned }} 本</span>
+          </div>
+          <v-spacer/>
+          <v-btn small text @click="stopSearch">停止筛选</v-btn>
+        </div>
+      </div>
       <div v-if="!searched && !searching" class="empty">
         <v-icon size="44" class="mb-3">mdi-book-search-outline</v-icon>
         <div class="text-body-1 font-weight-medium">查找还没下载过的作品</div>
@@ -36,8 +48,8 @@
         <p v-if="query !== currentQuery || sort !== currentSort" class="text-caption mt-3">当前结果与补书范围仍按「{{ currentQuery }}」计算，点击搜索更新。</p>
         <div class="d-flex align-center flex-wrap actions my-4">
           <v-checkbox class="mt-0 pt-0" hide-details dense label="本页全选" :input-value="allSelected"
-                      :disabled="!results.length" :indeterminate="someSelected && !allSelected" @change="togglePage"/>
-          <span class="text-caption muted">本页 {{ results.length }} 本 · 已跳过 {{ skipped }} 本</span>
+                      :disabled="!results.length || searching" :indeterminate="someSelected && !allSelected" @change="togglePage"/>
+          <span class="text-caption muted">本页 {{ results.length }} 本 · 累计跳过 {{ skipped }} 本<span v-if="totalPages"> · 共 {{ totalPages }} 页</span></span>
           <v-spacer/>
           <v-switch v-model="original" class="mt-0 pt-0" inset dense hide-details label="原文"/>
         </div>
@@ -51,13 +63,18 @@
         </div>
         <div v-if="!results.length && !searching" class="empty">
           <v-icon large class="mb-2">mdi-book-check-outline</v-icon>
-          <p>{{ skipped ? '本页作品均已下载或正在处理' : '没有找到匹配的新作' }}</p>
+          <p>{{ skipped ? '匹配的作品均已下载或正在处理' : '没有找到匹配的新作' }}</p>
         </div>
         <div class="results" :class="{loading: searching}">
           <nhentai-gallery v-for="item in results" :key="item.id" :gallery="item" :selected="selected.includes(item.id)"
                            :original="original" @toggle="toggle(item.id)" @open="showDetail(item)"/>
         </div>
-        <v-pagination v-if="totalPages > 1" class="mt-5" :value="page" :length="totalPages"
+        <div v-if="totalPages === null" class="d-flex justify-center align-center actions mt-5">
+          <v-btn small outlined :disabled="searching || page === 1" @click="search(page - 1, false)">上一页</v-btn>
+          <span class="text-body-2">第 {{ page }} 页</span>
+          <v-btn small outlined color="primary" :disabled="searching" @click="search(page + 1, false)">下一页</v-btn>
+        </div>
+        <v-pagination v-else-if="totalPages > 1" class="mt-5" :value="page" :length="totalPages"
                       :total-visible="$vuetify.breakpoint.xs ? 4 : 7" :disabled="searching" @input="search($event, false)"/>
       </template>
     </section>
@@ -145,6 +162,11 @@
               <v-list-item-content>
                 <v-list-item-title>{{ book.title || '#' + book.id }}</v-list-item-title>
                 <v-list-item-subtitle v-if="!book.bookId">{{ book.error || '已不在库中' }}</v-list-item-subtitle>
+                <v-list-item-subtitle v-else-if="book.aiStatus === 'FAILED'" class="error--text">
+                  AI 标题翻译失败{{ book.aiError ? ' · ' + book.aiError : '' }}
+                </v-list-item-subtitle>
+                <v-list-item-subtitle v-else-if="book.aiStatus === 'STALE'">尚无 AI 译名，可在元数据增强中单独重跑</v-list-item-subtitle>
+                <v-list-item-subtitle v-else-if="book.aiStatus === 'WAITING' || book.aiStatus === 'RUNNING'">正在生成 AI 译名</v-list-item-subtitle>
               </v-list-item-content>
               <v-icon v-if="book.bookId">mdi-chevron-right</v-icon>
             </v-list-item>
@@ -165,16 +187,29 @@ import {LibraryDto} from '@/types/komga-libraries'
 const message = (e: any) => e.response?.data?.message || '请求失败，请稍后重试'
 const defaults = (): IntakeSettings => ({libraryId: '', intervalSeconds: 35, apiKeyConfigured: false, credentialsInvalid: false, nextDownloadAt: 0})
 
+function waitForRetry(until: number, signal: AbortSignal) {
+  return new Promise<void>(resolve => {
+    function finish() {
+      window.clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = window.setTimeout(finish, Math.max(until - Date.now(), 1000))
+    signal.addEventListener('abort', finish)
+  })
+}
+
 export default Vue.extend({
   name: 'NhentaiIntake',
   components: {NhentaiGallery},
   data: () => ({
     tab: 0, loaded: false, error: '', busy: false, polling: false, timer: 0,
     settings: defaults(), draft: defaults(), settingsOpen: false, apiKey: '', clearKey: false, settingsMessage: '', testPassed: false,
-    query: '', sort: 'popular', currentQuery: '', currentSort: '', page: 1, totalPages: 1, skipped: 0, original: false,
+    query: '', sort: 'popular', currentQuery: '', currentSort: '', page: 1, totalPages: null as number | null, skipped: 0, original: false,
     sorts: [{text: '热门', value: 'popular'}, {text: '最新', value: 'date'}],
     examples: ['language:chinese pages:>20', 'artist:"作者名"', 'tag:"标签名"'],
-    searching: false, searched: false, results: [] as Gallery[], selected: [] as number[],
+    searchRequest: null as AbortController | null, targetPage: 1, scanned: 0, retryAt: 0,
+    searched: false, results: [] as Gallery[], selected: [] as number[],
     detail: null as Gallery | null, detailOpen: false, detailLoading: false, detailError: '',
     batches: [] as IntakeBatch[], books: [] as IntakeBook[], booksOpen: false,
   }),
@@ -182,7 +217,8 @@ export default Vue.extend({
     libraries(): LibraryDto[] { return this.$store.getters.getLibraries.filter((item: LibraryDto) => !item.unavailable && item.scanCbx) },
     libraryName(): string { return this.library(this.settings.libraryId) },
     configured(): boolean { return !!this.libraryName && this.settings.apiKeyConfigured && !this.settings.credentialsInvalid },
-    canSearch(): boolean { return !!this.query?.trim() && !this.searching && !this.busy },
+    searching(): boolean { return !!this.searchRequest },
+    canSearch(): boolean { return !!this.query?.trim() && !this.busy },
     allSelected(): boolean { return !!this.results.length && this.results.every(g => this.selected.includes(g.id)) },
     someSelected(): boolean { return this.results.some(g => this.selected.includes(g.id)) },
     activeCount(): number { return this.batches.filter(this.active).length },
@@ -191,8 +227,10 @@ export default Vue.extend({
     settingsOpen(open: boolean) { if (!open) this.apiKey = '' },
     '$route.query.q'() { this.fromRoute() },
     tab(value: number) {
-      if (value === 1) this.refresh()
-      else if (this.searched && !this.searching) this.search(this.page, false)
+      if (value === 1) {
+        this.stopSearch()
+        this.refresh()
+      } else if (this.searched) this.search(this.page, false)
     },
   },
   async mounted() {
@@ -202,7 +240,10 @@ export default Vue.extend({
     await this.refresh()
     this.fromRoute()
   },
-  beforeDestroy() { window.clearInterval(this.timer) },
+  beforeDestroy() {
+    this.stopSearch()
+    window.clearInterval(this.timer)
+  },
   methods: {
     batchProgress,
     time(value: number): string { return new Date(value).toLocaleString() },
@@ -260,26 +301,57 @@ export default Vue.extend({
         this.refresh()
       }
     },
+    stopSearch() {
+      this.searchRequest?.abort()
+      this.searchRequest = null
+    },
+    async loadPage(query: string, sort: string, page: number, fresh: boolean, signal: AbortSignal): Promise<GalleryPage | undefined> {
+      let refresh = fresh
+      while (!signal.aborted) {
+        try {
+          const {data} = await this.$http.get<GalleryPage>(intakeApi + '/search', {params: {query, sort, page, refresh}, signal})
+          if (signal.aborted) return
+          this.scanned = data.scanned
+          if (!data.scanning) return data
+        } catch (e) {
+          const until = e.response?.data?.retryAt
+          if (signal.aborted || e.response?.status !== 429 || !until) throw e
+          this.retryAt = until
+          await waitForRetry(until, signal)
+          if (signal.aborted) return
+          this.retryAt = 0
+        }
+        refresh = false
+      }
+    },
     async search(page: number, fresh: boolean) {
-      if (this.searching || (fresh && !this.canSearch)) return
+      if (fresh && !this.canSearch) return
+      this.stopSearch()
       const query = fresh ? this.query.trim() : this.currentQuery
       const sort = fresh ? this.sort : this.currentSort
-      this.searching = true
+      this.searchRequest = new AbortController()
+      const {signal} = this.searchRequest
+      this.targetPage = page
+      this.scanned = 0
+      this.retryAt = 0
       this.error = ''
+      if (!fresh && page !== this.page) (this.$refs.searchBar as HTMLElement).scrollIntoView?.({block: 'start'})
       try {
-        const {data} = await this.$http.get<GalleryPage>(intakeApi + '/search', {params: {query, sort, page}})
+        const data = await this.loadPage(query, sort, page, fresh, signal)
+        if (!data || signal.aborted) return
         if (query !== this.currentQuery || sort !== this.currentSort) this.selected = []
         this.currentQuery = query
         this.currentSort = sort
-        this.page = page
+        this.page = data.page
         this.results = data.results
-        this.totalPages = data.totalPages
+        this.totalPages = data.totalPages ?? null
         this.skipped = data.skipped
         this.searched = true
       } catch (e) {
+        if (signal.aborted) return
         this.error = message(e)
         if (fresh) this.searched = false
-      } finally { this.searching = false }
+      } finally { if (!signal.aborted) this.searchRequest = null }
     },
     toggle(id: number) {
       this.selected = this.selected.includes(id) ? this.selected.filter(x => x !== id) : [...this.selected, id]
@@ -342,7 +414,7 @@ export default Vue.extend({
 
 <style scoped>
 .intake-page { max-width: 1540px; }
-.search-bar { display: grid; grid-template-columns: minmax(0, 1fr) 120px auto; gap: 12px; }
+.search-bar { display: grid; grid-template-columns: minmax(0, 1fr) 120px auto; gap: 12px; scroll-margin-top: 80px; }
 .actions { gap: 10px 16px; }
 .results { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 410px), 1fr)); gap: 16px; }
 .loading { opacity: .55; pointer-events: none; }

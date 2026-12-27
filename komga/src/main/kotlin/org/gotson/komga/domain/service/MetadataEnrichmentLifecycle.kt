@@ -170,7 +170,7 @@ class MetadataEnrichmentLifecycle(
         when (processor) {
           MetadataEnrichmentProcessor.AI_TITLE ->
             objectMapper.writeValueAsString(
-              MetadataEnrichmentAiResult(aiClient.translate(source.summary.ifBlank { source.originalTitle })),
+              MetadataEnrichmentAiResult(checkNotNull(aiClient.translate(source.summary.ifBlank { source.originalTitle }))),
             )
           MetadataEnrichmentProcessor.METADATA ->
             objectMapper.writeValueAsString(
@@ -197,9 +197,10 @@ class MetadataEnrichmentLifecycle(
         }
       }
     } catch (exception: Exception) {
-      logger.warn { "Metadata enrichment failed for book $bookId, processor $processor, revision $revision: ${exception.javaClass.simpleName}" }
+      val reason = if (exception is MetadataEnrichmentAiClient.HttpFailure) "HTTP ${exception.status}" else exception.javaClass.simpleName
+      logger.warn { "Metadata enrichment failed for book $bookId, processor $processor, revision $revision: $reason" }
       synchronized(stateMutationLock) {
-        stateRepository.markFailure(bookId, processor, revision, exception.javaClass.simpleName)
+        stateRepository.markFailure(bookId, processor, revision, reason)
       }
     }
   }

@@ -2,16 +2,19 @@ package org.gotson.komga.infrastructure.nhentai
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.ninjasquad.springmockk.MockkBean
+import com.sun.net.httpserver.HttpServer
 import io.mockk.verify
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.gotson.komga.application.tasks.TaskEmitter
 import org.gotson.komga.domain.model.Book
+import org.gotson.komga.domain.model.BookMetadataPatchCapability
 import org.gotson.komga.domain.model.BookWithMedia
 import org.gotson.komga.domain.model.DedupLibrarySettings
 import org.gotson.komga.domain.model.KomgaUser
 import org.gotson.komga.domain.model.Library
 import org.gotson.komga.domain.model.Media
+import org.gotson.komga.domain.model.MetadataEnrichmentProcessor
 import org.gotson.komga.domain.model.ReadProgress
 import org.gotson.komga.domain.persistence.BookRepository
 import org.gotson.komga.domain.persistence.DedupRepository
@@ -19,13 +22,17 @@ import org.gotson.komga.domain.persistence.KomgaUserRepository
 import org.gotson.komga.domain.persistence.LibraryRepository
 import org.gotson.komga.domain.persistence.MediaRepository
 import org.gotson.komga.domain.persistence.ReadProgressRepository
+import org.gotson.komga.domain.persistence.SeriesRepository
 import org.gotson.komga.domain.service.BookLifecycle
+import org.gotson.komga.domain.service.BookMetadataLifecycle
 import org.gotson.komga.domain.service.LibraryContentLifecycle
 import org.gotson.komga.domain.service.MetadataEnrichmentLifecycle
+import org.gotson.komga.domain.service.SeriesMetadataLifecycle
 import org.gotson.komga.infrastructure.configuration.KomgaProperties
 import org.gotson.komga.infrastructure.hash.Hasher
 import org.gotson.komga.infrastructure.jooq.main.ServerSettingsDao
 import org.gotson.komga.infrastructure.metadata.enrichment.MetadataEnrichmentDictionaryService
+import org.gotson.komga.infrastructure.metadata.enrichment.MetadataEnrichmentSettingsProvider
 import org.gotson.komga.infrastructure.metadata.enrichment.MetadataEnrichmentSourceExtractor
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
@@ -46,6 +53,7 @@ import reactor.core.publisher.Flux
 import reactor.core.publisher.Mono
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
+import java.net.InetSocketAddress
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.zip.ZipEntry
@@ -72,6 +80,10 @@ class NhentaiIntakeTest(
   @Autowired private val media: MediaRepository,
   @Autowired private val bookLifecycle: BookLifecycle,
   @Autowired private val enrichment: MetadataEnrichmentLifecycle,
+  @Autowired private val ai: MetadataEnrichmentSettingsProvider,
+  @Autowired private val bookMetadata: BookMetadataLifecycle,
+  @Autowired private val seriesMetadata: SeriesMetadataLifecycle,
+  @Autowired private val series: SeriesRepository,
   @Autowired private val extractor: MetadataEnrichmentSourceExtractor,
   @Autowired private val hasher: Hasher,
   @Autowired private val archive: NhentaiArchive,
@@ -209,7 +221,7 @@ class NhentaiIntakeTest(
                 """{"url":"https://files.nhentai.net/original.cbz","expires_at":4102444800}"""
               } else {
                 """{"id":$galleryId,"num_pages":${if (galleryId == 11L) 1 else 2},"title":{"japanese":"Title?A","english":"Art & Music"},
-               "tags":[{"type":"artist","name":"Poet"},{"type":"tag","name":"bird"}]}"""
+               "tags":[{"type":"artist","name":"Poet"},{"type":"tag","name":"bird"},{"type":"parody","name":"original"}]}"""
               }
             response.header("Content-Type", "application/json").body(body)
           }
@@ -238,8 +250,15 @@ class NhentaiIntakeTest(
     val source = extractor.extract(BookWithMedia(book, analyzed))!!
     assertThat(source.galleryId).isEqualTo(11)
     assertThat(source.originalTitle).isEqualTo("Art & Music")
+    assertThat(source.originalSeries).isEqualTo(source.originalTitle)
     assertThat(source.contentTagCount).isEqualTo(1)
     assertThat(enrichment.observe(book.id)).isTrue()
+    db.execute("UPDATE BOOK_ENRICHMENT_STATE SET STATUS='FAILED',LAST_ERROR='HTTP 403' WHERE BOOK_ID=? AND PROCESSOR='AI_TITLE'", book.id)
+    val imported = queue.books(first).single()
+    assertThat(imported.aiStatus).isEqualTo("FAILED")
+    assertThat(imported.aiError).isEqualTo("HTTP 403")
+    assertThat(imported.error).isNull()
+    verifyTitleRetry(book, first)
     assertThat(queue.authors(book.id, null)).containsExactly("Poet")
     assertThat(queue.authors(null, book.seriesId)).containsExactly("Poet")
     val collision = client.gallery(11).copy(id = 13, subtitle = "Title:A")
@@ -288,6 +307,172 @@ class NhentaiIntakeTest(
     Files.createSymbolicLink(root.resolve("test"), root.parent)
     assertThatThrownBy { archive.destination(Library("test", root.toUri().toURL()), gallery) }.isInstanceOf(IntakeException::class.java)
   }
+
+  private fun verifyTitleRetry(
+    book: Book,
+    batch: String,
+  ) {
+    val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+    server.createContext("/v1/chat/completions") { exchange ->
+      val request = mapper.readTree(exchange.requestBody)
+      val response =
+        if (request.path("max_tokens").asInt() <= 1024)
+          """{"choices":[{"finish_reason":"length","message":{"content":null}}]}"""
+        else
+          """{"choices":[{"finish_reason":"stop","message":{"content":"AAAA春日花园BBBB"}}]}"""
+      val bytes = response.toByteArray()
+      exchange.responseHeaders.add("Content-Type", "application/json")
+      exchange.sendResponseHeaders(200, bytes.size.toLong())
+      exchange.responseBody.use { it.write(bytes) }
+    }
+    server.start()
+    val previousUrl = ai.aiBaseUrl
+    val previousModel = ai.aiModel
+    val previousKey = ai.aiApiKey
+    val previousEnabled = ai.aiEnabled
+    try {
+      ai.aiBaseUrl = "http://127.0.0.1:${server.address.port}"
+      ai.aiApiKey = "test-only"
+      ai.aiModel = "test"
+      ai.aiEnabled = true
+      val processor = MetadataEnrichmentProcessor.AI_TITLE
+      assertThat(enrichment.requestRun(book.id, processor)).isTrue()
+      val revision = db.fetchOne("SELECT REVISION FROM BOOK_ENRICHMENT_STATE WHERE BOOK_ID=? AND PROCESSOR='AI_TITLE'", book.id)!!.get(0, Long::class.java)!!
+      enrichment.process(book.id, processor, revision, 0)
+      bookMetadata.refreshMetadata(book, setOf(BookMetadataPatchCapability.TITLE))
+      seriesMetadata.refreshMetadata(series.findByIdOrNull(book.seriesId)!!)
+      val imported = queue.books(batch).single()
+      assertThat(imported.aiStatus).isEqualTo("SUCCESS")
+      assertThat(imported.title).isEqualTo("春日花园")
+      assertThat(db.fetchOne("SELECT TITLE FROM SERIES_METADATA WHERE SERIES_ID=?", book.seriesId)!!.get(0)).isEqualTo(imported.title)
+    } finally {
+      server.stop(0)
+      ai.aiEnabled = previousEnabled
+      ai.aiBaseUrl = previousUrl
+      ai.aiModel = previousModel
+      ai.aiApiKey = previousKey
+    }
+  }
+
+  @Test
+  fun `search fills pages after history and queue exclusions and keeps overflow in source order`() {
+    val requests = mutableListOf<Int>()
+    val client = searchClient(listOf(1L..25L, 26L..50L, 51L..75L, 75L..99L, 100L..105L), requests)
+    (1L..24L).forEach(queue::remember)
+    val pending = queue.create("L", "disk", "query", "popular", (26L..50L).toList())
+
+    fun page(number: Int) = client.search("query", "popular", number, queue::excluded)
+    val first = page(1)
+    assertThat(first.results.map { it.id }).isEqualTo(listOf(25L) + (51L..74L))
+    assertThat(first.skipped).isEqualTo(49)
+    assertThat(first.totalPages).isNull()
+    assertThat(first.scanning).isFalse()
+    assertThat(requests).containsExactly(1, 2, 3)
+    assertThat(page(2).results.map { it.id }).isEqualTo((75L..99L).toList())
+    val last = page(3)
+    assertThat(last.results.map { it.id }).isEqualTo((100L..105L).toList())
+    assertThat(last.totalPages).isEqualTo(3)
+    assertThat(last.scanned).isEqualTo(105)
+    assertThat(page(1).results).isEqualTo(first.results)
+
+    (100L..105L).forEach(queue::remember)
+    val shortened = page(3)
+    assertThat(shortened.page).isEqualTo(2)
+    assertThat(shortened.totalPages).isEqualTo(2)
+    assertThat(shortened.results.map { it.id }).isEqualTo((75L..99L).toList())
+    queue.cancel(pending)
+    assertThat(page(1).results.map { it.id }).isEqualTo((25L..49L).toList())
+    assertThat(requests).containsExactly(1, 2, 3, 4, 5)
+
+    // The full-batch preview must still enumerate the original source pages.
+    val raw = client.candidates("query", "popular", 1)
+    assertThat(raw.results.map { it.id }).isEqualTo((1L..25L).toList())
+    assertThat(raw.totalPages).isEqualTo(5)
+  }
+
+  @Test
+  fun `a sparse 252 page search fetches each source page once and fills the first page before the end`() {
+    val requests = mutableListOf<Int>()
+    val client = searchClient((0L..251L).map { (it * 25 + 1)..(it * 25 + 25) }, requests)
+    val fresh = listOf(25L) + (1L..25L).map { it * 250 }
+
+    fun page(number: Int): GalleryPage {
+      repeat(63) {
+        val result = client.search("art", "popular", number, { ids -> ids.toSet() - fresh.toSet() })
+        if (!result.scanning) return result
+      }
+      error("Search did not make progress")
+    }
+
+    assertThat(page(1).results.map { it.id }).isEqualTo(fresh.take(25))
+    assertThat(requests).hasSize(240)
+    val last = page(2)
+    assertThat(last.results.single().id).isEqualTo(fresh.last())
+    assertThat(last.skipped).isEqualTo(6274)
+    assertThat(last.totalPages).isEqualTo(2)
+    assertThat(page(1).results.map { it.id }).isEqualTo(fresh.take(25))
+    assertThat(requests).isEqualTo((1..252).toList())
+  }
+
+  @Test
+  fun `search bounds work per request and never exposes a page of skipped results`() {
+    val requests = mutableListOf<Int>()
+    val client = searchClient((0L..5L).map { (it * 25 + 1)..(it * 25 + 25) }, requests)
+
+    fun page(number: Int) = client.search("query", "date", number, queue::excluded)
+    (1L..100L).forEach(queue::remember)
+    (126L..150L).forEach(queue::remember)
+    val progress = page(1)
+    assertThat(progress.scanning).isTrue()
+    assertThat(progress.scanned).isEqualTo(100)
+    assertThat(progress.totalPages).isNull()
+    assertThat(requests).containsExactly(1, 2, 3, 4)
+    val first = page(1)
+    assertThat(first.results.map { it.id }).isEqualTo((101L..125L).toList())
+    assertThat(first.totalPages).isNull()
+    assertThat(requests).containsExactly(1, 2, 3, 4, 5)
+    val end = page(2)
+    assertThat(end.results).isEqualTo(first.results)
+    assertThat(end.page).isEqualTo(1)
+    assertThat(end.totalPages).isEqualTo(1)
+    assertThat(end.scanning).isFalse()
+    (101L..125L).forEach(queue::remember)
+    val empty = page(1)
+    assertThat(empty.results).isEmpty()
+    assertThat(empty.skipped).isEqualTo(150)
+    assertThat(empty.totalPages).isZero()
+    assertThat(empty.scanning).isFalse()
+    assertThat(requests).containsExactly(1, 2, 3, 4, 5, 6)
+    assertThat(client.search("query", "date", 1, queue::excluded, refresh = true).scanning).isTrue()
+    assertThat(requests.takeLast(4)).containsExactly(1, 2, 3, 4)
+    assertThatThrownBy { page(0) }.isInstanceOf(IntakeException::class.java)
+  }
+
+  private fun searchClient(
+    pages: List<LongRange>,
+    requests: MutableList<Int>,
+  ) = NhentaiClient(
+    WebClient.builder().exchangeFunction { req ->
+      assertThat(req.url().path).isEqualTo("/api/v2/search")
+      val page =
+        req
+          .url()
+          .query
+          .substringAfter("page=")
+          .toInt()
+      requests.add(page)
+      val rows = pages[page - 1].map { mapOf("id" to it, "num_pages" to 10) }
+      Mono.just(
+        ClientResponse
+          .create(HttpStatus.OK)
+          .header("Content-Type", "application/json")
+          .body(mapper.writeValueAsString(mapOf("result" to rows, "num_pages" to pages.size)))
+          .build(),
+      )
+    },
+    settings,
+    dictionary,
+  )
 
   @Test
   fun `native search syntax is encoded once and tags are batched only for new works`() {

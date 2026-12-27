@@ -140,7 +140,8 @@ class NhentaiArchive(
     field("Year", date?.year)
     field("Month", date?.monthValue)
     field("Day", date?.dayOfMonth)
-    field("Series", tags.getValue("parody").joinToString())
+    // One directory per gallery. The source's parody tag (often "original") stays in metadata.json.
+    field("Series", g.title.ifBlank { g.subtitle })
     field("Writer", tags.getValue("artist").joinToString(" & "))
     field("Groups", tags.getValue("group").joinToString())
     field("Characters", tags.getValue("character").joinToString())

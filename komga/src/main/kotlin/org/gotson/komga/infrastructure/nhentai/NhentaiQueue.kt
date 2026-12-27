@@ -28,6 +28,8 @@ data class IntakeBook(
   val title: String,
   val bookId: String?,
   val error: String?,
+  val aiStatus: String?,
+  val aiError: String?,
 )
 
 data class IntakeWork(
@@ -235,11 +237,25 @@ class NhentaiQueue(
   fun books(batch: String): List<IntakeBook> =
     db
       .fetch(
-        """SELECT i.GALLERY_ID,i.TITLE,b.ID AS BOOK_ID,i.ERROR FROM NHENTAI_ITEM i
+        """SELECT i.GALLERY_ID,COALESCE(NULLIF(m.TITLE,''),i.TITLE) AS TITLE,b.ID AS BOOK_ID,i.ERROR,
+           CASE WHEN e.STATUS='STALE' AND e.RESULT_JSON IS NOT NULL THEN NULL ELSE e.STATUS END AS AI_STATUS,
+           e.LAST_ERROR AS AI_ERROR FROM NHENTAI_ITEM i
          LEFT JOIN BOOK b ON i.BOOK_ID=b.ID AND b.DELETED_DATE IS NULL
+         LEFT JOIN NHENTAI_LIBRARY_SOURCE s ON s.BOOK_ID=b.ID AND s.GALLERY_ID=i.GALLERY_ID
+         LEFT JOIN BOOK_METADATA m ON m.BOOK_ID=s.BOOK_ID
+         LEFT JOIN BOOK_ENRICHMENT_STATE e ON e.BOOK_ID=s.BOOK_ID AND e.PROCESSOR='AI_TITLE'
          WHERE i.BATCH_ID=? AND i.STATE IN ('DONE','FAILED','REGISTRATION_FAILED') ORDER BY i.rowid""",
         batch,
-      ).map { IntakeBook(it.long("GALLERY_ID"), it.string("TITLE"), it.get("BOOK_ID") as String?, it.get("ERROR") as String?) }
+      ).map {
+        IntakeBook(
+          it.long("GALLERY_ID"),
+          it.string("TITLE"),
+          it.get("BOOK_ID") as String?,
+          it.get("ERROR") as String?,
+          it.get("AI_STATUS") as String?,
+          it.get("AI_ERROR") as String?,
+        )
+      }
 
   fun hasWork(): Boolean =
     db.fetchOne(

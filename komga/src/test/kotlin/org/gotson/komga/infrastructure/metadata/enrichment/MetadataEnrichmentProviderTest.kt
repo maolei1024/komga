@@ -18,6 +18,36 @@ import org.junit.jupiter.api.Test
 
 class MetadataEnrichmentProviderTest {
   @Test
+  fun `a legacy single book gallery uses the source title until a translation is available`() {
+    val mapper = jacksonObjectMapper()
+    val states = mockk<MetadataEnrichmentStateRepository>()
+    val books = mockk<BookRepository>()
+    val book = BookWithMedia(makeBook("book.cbz", id = "book"), Media(bookId = "book"))
+    val source = MetadataEnrichmentSource(55, "rev", "https://nhentai.net/g/55/", "Book", "original", "Summary", 10, emptyList())
+    val ai = MetadataEnrichmentProcessor.AI_TITLE
+    val state = MetadataEnrichmentState("book", ai, MetadataEnrichmentStatus.FAILED, 1, "", mapper.writeValueAsString(source))
+    val provider = MetadataEnrichmentProvider(states, books, mapper)
+    every { states.find("book", ai) } returns state
+    every { books.findAllBySeriesId(book.book.seriesId) } returns listOf(book.book)
+    assertThat(provider.getSeriesMetadataFromBook(book, false)?.title).isEqualTo("Book")
+    val invalid = state.copy(resultJson = mapper.writeValueAsString(MetadataEnrichmentAiResult("null")))
+    every { states.find("book", ai) } returns invalid
+    every { states.findAllByBookId("book") } returns listOf(invalid)
+    assertThat(provider.getBookMetadataFromBook(book)?.title).isNull()
+    assertThat(provider.getSeriesMetadataFromBook(book, false)?.title).isEqualTo("Book")
+    val translated = state.copy(resultJson = mapper.writeValueAsString(MetadataEnrichmentAiResult("译名")))
+    every { states.find("book", ai) } returns translated
+    every { states.findAllByBookId("book") } returns listOf(translated)
+    assertThat(provider.getBookMetadataFromBook(book)?.title).isEqualTo("译名")
+    assertThat(provider.getSeriesMetadataFromBook(book, false)?.title).isEqualTo("译名")
+    every { states.find("book", ai) } returns state.copy(inputJson = mapper.writeValueAsString(source.copy(originalSeries = "Series")))
+    assertThat(provider.getSeriesMetadataFromBook(book, false)).isNull()
+    every { states.find("book", ai) } returns state
+    every { books.findAllBySeriesId(book.book.seriesId) } returns listOf(book.book, makeBook("second.cbz"))
+    assertThat(provider.getSeriesMetadataFromBook(book, false)).isNull()
+  }
+
+  @Test
   fun `display tags exclude authors and buckets while unknown tags remain visible`() {
     val mapper = jacksonObjectMapper()
     val states = mockk<MetadataEnrichmentStateRepository>()

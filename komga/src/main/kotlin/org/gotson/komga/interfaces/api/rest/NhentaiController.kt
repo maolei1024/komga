@@ -54,7 +54,7 @@ class NhentaiController(
   @PutMapping("settings")
   fun update(
     @RequestBody input: UpdateSettings,
-  ) = settings.update(input.libraryId, input.apiKey, input.intervalSeconds, input.clearKey)
+  ) = settings.update(input.libraryId, input.apiKey, input.intervalSeconds, input.clearKey).also { client.clearSearchCache() }
 
   @PostMapping("test")
   fun test() = client.test()
@@ -70,7 +70,8 @@ class NhentaiController(
     @RequestParam query: String,
     @RequestParam(defaultValue = "popular") sort: String,
     @RequestParam(defaultValue = "1") page: Int,
-  ) = client.search(query.trim(), sort, page, queue::excluded)
+    @RequestParam(defaultValue = "false") refresh: Boolean,
+  ) = client.search(query.trim(), sort, page, queue::excluded, refresh)
 
   @GetMapping("galleries/{id}")
   fun gallery(

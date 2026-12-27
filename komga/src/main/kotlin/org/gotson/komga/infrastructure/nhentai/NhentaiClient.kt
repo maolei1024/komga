@@ -39,8 +39,11 @@ data class Gallery(
 
 data class GalleryPage(
   val results: List<Gallery>,
-  val totalPages: Int,
+  val page: Int,
+  val totalPages: Int?,
+  val scanned: Int,
   val skipped: Int,
+  val scanning: Boolean,
 )
 
 data class Candidate(
@@ -84,6 +87,23 @@ class NhentaiClient(
       .expireAfterWrite(Duration.ofMinutes(10))
       .build<Long, String>()
   private val servers = Caffeine.newBuilder().expireAfterWrite(Duration.ofHours(1)).build<String, List<String>>()
+  private val searches =
+    Caffeine
+      .newBuilder()
+      .maximumSize(4)
+      .expireAfterAccess(Duration.ofMinutes(10))
+      .build<SearchKey, SearchResults>()
+
+  private data class SearchKey(
+    val query: String,
+    val sort: String,
+  )
+
+  private class SearchResults {
+    val rows = linkedMapOf<Long, JsonNode>()
+    var sourcePage = 0
+    var exhausted = false
+  }
 
   fun test() {
     val key = settings.key()
@@ -97,11 +117,48 @@ class NhentaiClient(
     sort: String,
     page: Int,
     excluded: (List<Long>) -> Set<Long>,
+    refresh: Boolean = false,
   ): GalleryPage {
-    val result = lookup(query, sort, page)
-    val ids = result.rows.map { it.path("id").asLong() }
-    val skip = excluded(ids)
-    val visible = result.rows.filterNot { it.path("id").asLong() in skip }
+    if (page < 1) throw IntakeException("查询页码无效")
+    val key = SearchKey(query, sort)
+    if (refresh) searches.invalidate(key)
+    val search = searches.get(key) { SearchResults() }
+    synchronized(search) {
+      // Recheck local state even on a cache hit. Jobs can be added or cancelled between page views.
+      val skip = excluded(search.rows.keys.toList())
+      val matches =
+        search.rows.keys
+          .filterNot { it in skip }
+          .toMutableList()
+      val target = page.toLong() * PAGE_SIZE
+      var remaining = SOURCE_PAGES_PER_REQUEST
+      while (matches.size < target && !search.exhausted && remaining-- > 0) {
+        val source = lookup(query, sort, search.sourcePage + 1)
+        val ids = source.rows.map { it.path("id").asLong() }.filterNot(search.rows::containsKey)
+        val hidden = excluded(ids)
+        source.rows.forEach { search.rows.putIfAbsent(it.path("id").asLong(), it) }
+        matches.addAll(ids.filterNot { it in hidden })
+        search.sourcePage++
+        search.exhausted = search.sourcePage >= source.totalPages || source.rows.isEmpty()
+      }
+
+      val scanned = search.rows.size
+      val skipped = scanned - matches.size
+      if (matches.size < target && !search.exhausted) {
+        return GalleryPage(emptyList(), page, null, scanned, skipped, scanning = true)
+      }
+      // The final source pages may contain no new IDs. Stay on the last nonempty page.
+      val total = if (search.exhausted) (matches.size + PAGE_SIZE - 1) / PAGE_SIZE else null
+      val current = if (total == null) page else page.coerceAtMost(total.coerceAtLeast(1))
+      val start = (current - 1) * PAGE_SIZE
+      val visible = matches.subList(start, minOf(start + PAGE_SIZE, matches.size)).map(search.rows::getValue)
+      return GalleryPage(galleries(visible), current, total, scanned, skipped, scanning = false)
+    }
+  }
+
+  fun clearSearchCache() = searches.invalidateAll()
+
+  private fun galleries(visible: List<JsonNode>): List<Gallery> {
     val tagIds = visible.flatMap { it.path("tag_ids").map(JsonNode::asLong) }.distinct()
     val resolved = tags.getAllPresent(tagIds).toMutableMap()
     (tagIds - resolved.keys).chunked(100).forEach { chunk ->
@@ -113,7 +170,7 @@ class NhentaiClient(
         }
       }
     }
-    return GalleryPage(visible.map { gallery(it, resolved) }, result.totalPages, ids.size - visible.size)
+    return visible.map { gallery(it, resolved) }
   }
 
   // Freezing an all-pages batch needs neither tag lookups nor per-gallery metadata.
@@ -326,6 +383,8 @@ class NhentaiClient(
     }
 
   companion object {
+    private const val PAGE_SIZE = 25
+    private const val SOURCE_PAGES_PER_REQUEST = 4
     const val MAX_ARCHIVE = 2L * 1024 * 1024 * 1024
     const val RESERVE = 128L * 1024 * 1024
     private val languages = mapOf("chinese" to "中文", "english" to "英语", "japanese" to "日语", "korean" to "韩语", "translated" to "翻译", "rewrite" to "改写")

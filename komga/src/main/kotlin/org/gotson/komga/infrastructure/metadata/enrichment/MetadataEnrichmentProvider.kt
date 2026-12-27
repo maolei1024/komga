@@ -29,10 +29,7 @@ class MetadataEnrichmentProvider(
 
   override fun getBookMetadataFromBook(book: BookWithMedia): BookMetadataPatch? {
     val states = stateRepository.findAllByBookId(book.book.id).associateBy { it.processor }
-    val title =
-      states[MetadataEnrichmentProcessor.AI_TITLE]?.resultJson?.let {
-        objectMapper.readValue(it, MetadataEnrichmentAiResult::class.java).title
-      }
+    val title = translatedTitle(states[MetadataEnrichmentProcessor.AI_TITLE]?.resultJson)
     val state = states[MetadataEnrichmentProcessor.METADATA] ?: return title?.let { BookMetadataPatch(title = it) }
     val source = objectMapper.readValue(state.inputJson, MetadataEnrichmentSource::class.java)
     val result =
@@ -54,7 +51,10 @@ class MetadataEnrichmentProvider(
     appendVolumeToTitle: Boolean,
   ): SeriesMetadataPatch? {
     val state = stateRepository.find(book.book.id, MetadataEnrichmentProcessor.AI_TITLE) ?: return null
-    val title = state.resultJson?.let { objectMapper.readValue(it, MetadataEnrichmentAiResult::class.java).title } ?: return null
+    val title =
+      translatedTitle(state.resultJson)
+        ?: originalGalleryTitle(state.inputJson)
+        ?: return null
     if (bookRepository.findAllBySeriesId(book.book.seriesId).count { it.deletedDate == null } != 1) return null
     return SeriesMetadataPatch(
       status = null,
@@ -69,6 +69,19 @@ class MetadataEnrichmentProvider(
       totalBookCount = null,
       collections = emptySet(),
     )
+  }
+
+  private fun translatedTitle(result: String?): String? =
+    result
+      ?.let { objectMapper.readValue(it, MetadataEnrichmentAiResult::class.java).title }
+      ?.takeUnless { it.isBlank() || it.trim().equals("null", true) }
+
+  // Earlier nhentai imports put the "original" classification in the ComicInfo series field.
+  private fun originalGalleryTitle(input: String): String? {
+    val source = objectMapper.readValue(input, MetadataEnrichmentSource::class.java)
+    val id = source.galleryId ?: return null
+    if (source.sourceUrl.trimEnd('/') != "https://nhentai.net/g/$id" || !source.originalSeries.equals("original", true)) return null
+    return source.originalTitle.ifBlank { source.summary }.takeIf(String::isNotBlank)
   }
 
   override fun shouldLibraryHandlePatch(

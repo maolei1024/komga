@@ -158,6 +158,19 @@ class MetadataEnrichmentLifecycleTest {
   }
 
   @Test
+  fun `AI status exposes the HTTP code without provider details`() {
+    val processor = MetadataEnrichmentProcessor.AI_TITLE
+    val state = MetadataEnrichmentState("book", processor, MetadataEnrichmentStatus.RUNNING, 1, "hash", mapper.writeValueAsString(source))
+    every { settings.aiEnabled } returns true
+    every { settings.aiConfigured } returns true
+    every { states.markRunning("book", processor, 1) } returns true
+    every { states.find("book", processor) } returns state
+    every { ai.translate(any()) } throws MetadataEnrichmentAiClient.HttpFailure(403)
+    lifecycle.process("book", processor, 1, 0)
+    verify { states.markFailure("book", processor, 1, "HTTP 403") }
+  }
+
+  @Test
   fun `metadata observed before analysis is not cached as an empty source`() {
     every { books.findByIdOrNull("book") } returns makeBook("book.cbz", id = "book")
     every { media.findByIdOrNull("book") } returns Media(bookId = "book", status = Media.Status.UNKNOWN)

@@ -22,8 +22,11 @@ export interface Gallery {
 
 export interface GalleryPage {
   results: Gallery[]
-  totalPages: number
+  page: number
+  totalPages: number | null
+  scanned: number
   skipped: number
+  scanning: boolean
 }
 
 export interface IntakeSettings {
@@ -56,6 +59,8 @@ export interface IntakeBook {
   title: string
   bookId?: string
   error?: string
+  aiStatus?: string
+  aiError?: string
 }
 
 export function coverUrl(id: number, large = false): string {
