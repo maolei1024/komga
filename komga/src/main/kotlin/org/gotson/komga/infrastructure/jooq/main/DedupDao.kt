@@ -758,6 +758,14 @@ class DedupDao(
         .set(pairDecision.RESOLUTION_ID, value.resolutionId)
         .set(pairDecision.ACTOR_ID, value.actorId)
         .execute()
+      dslRW.execute(
+        """INSERT INTO CONTENT_RELATION(LEFT_ID,RIGHT_ID,LEFT_PAGES,RIGHT_PAGES,MATCHED,EVIDENCE,DECISION)
+        SELECT min(a.EDITION_ID,b.EDITION_ID),max(a.EDITION_ID,b.EDITION_ID),0,0,0,'{}','PRESERVE'
+        FROM CONTENT_BOOK_LINK a,CONTENT_BOOK_LINK b WHERE a.BOOK_ID=? AND b.BOOK_ID=? AND a.EDITION_ID<>b.EDITION_ID
+        ON CONFLICT(LEFT_ID,RIGHT_ID) DO UPDATE SET DECISION='PRESERVE' WHERE DECISION='AUTO'""",
+        value.bookLowId,
+        value.bookHighId,
+      )
     }
   }
 

@@ -81,7 +81,7 @@ class GorseReadingPreferenceLiveTest {
     every { settings.positiveFeedbackType } returns "favorite"
     every { settings.negativeFeedbackType } returns "dislike"
     val client = GorseClient(settings)
-    val service = GorsePreferenceService(client, settings)
+    val service = GorsePreferenceService(client, settings, mockk(relaxed = true))
     val userId = "komga-test-${UUID.randomUUID()}"
     val seriesId = "series-${UUID.randomUUID()}"
     var completions = 0

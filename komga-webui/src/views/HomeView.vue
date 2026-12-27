@@ -225,6 +225,9 @@
               <v-list-item :to="{name: 'nhentai-intake'}">
                 <v-list-item-title>{{ $t('custom_development.nhentai_intake') }}</v-list-item-title>
               </v-list-item>
+              <v-list-item :to="{name: 'works'}">
+                <v-list-item-title>作品档案</v-list-item-title>
+              </v-list-item>
               <v-list-item :to="{name: 'dedup-management'}">
                 <v-list-item-title>{{ $t('dedup.title') }}</v-list-item-title>
               </v-list-item>

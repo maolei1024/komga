@@ -3,6 +3,7 @@ package org.gotson.komga.infrastructure.nhentai
 import com.fasterxml.jackson.databind.JsonNode
 import com.github.benmanes.caffeine.cache.Caffeine
 import org.gotson.komga.domain.model.MetadataEnrichmentSourceTag
+import org.gotson.komga.infrastructure.content.ContentArchive
 import org.gotson.komga.infrastructure.metadata.enrichment.MetadataEnrichmentDictionaryService
 import org.gotson.komga.infrastructure.metadata.enrichment.MetadataEnrichmentSourceExtractor
 import org.springframework.core.io.buffer.DataBuffer
@@ -61,6 +62,7 @@ class NhentaiClient(
   builder: WebClient.Builder,
   private val settings: NhentaiSettings,
   private val dictionary: MetadataEnrichmentDictionaryService,
+  private val content: ContentArchive,
 ) {
   private val http =
     builder
@@ -135,7 +137,8 @@ class NhentaiClient(
       while (matches.size < target && !search.exhausted && remaining-- > 0) {
         val source = lookup(query, sort, search.sourcePage + 1)
         val ids = source.rows.map { it.path("id").asLong() }.filterNot(search.rows::containsKey)
-        val hidden = excluded(ids)
+        val known = excluded(ids)
+        val hidden = known + precheckRows(source.rows.filterNot { it.path("id").asLong() in known })
         source.rows.forEach { search.rows.putIfAbsent(it.path("id").asLong(), it) }
         matches.addAll(ids.filterNot { it in hidden })
         search.sourcePage++
@@ -173,13 +176,22 @@ class NhentaiClient(
     return visible.map { gallery(it, resolved) }
   }
 
-  // Freezing an all-pages batch needs neither tag lookups nor per-gallery metadata.
+  // Resolve raw artists and request thumbnails only for plausible title matches.
+  private fun precheckRows(rows: List<JsonNode>): Set<Long> {
+    val possible = rows.filter { content.mayMatch(gallery(it, emptyMap()).subtitle) }
+    if (possible.isEmpty()) return emptySet()
+    return galleries(possible).filter { g -> content.precheck(g) { cover(g.id, false).second } }.mapTo(hashSetOf()) { it.id }
+  }
+
   fun candidates(
     query: String,
     sort: String,
     page: Int,
+    excluded: (List<Long>) -> Set<Long> = { emptySet() },
   ): CandidatePage {
     val result = lookup(query, sort, page)
+    val known = excluded(result.rows.map { it.path("id").asLong() })
+    precheckRows(result.rows.filterNot { it.path("id").asLong() in known })
     return CandidatePage(result.rows.map { Candidate(it.path("id").asLong(), it.path("num_pages").asInt()) }, result.totalPages)
   }
 

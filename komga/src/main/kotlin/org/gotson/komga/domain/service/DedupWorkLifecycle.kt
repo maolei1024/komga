@@ -176,7 +176,7 @@ class DedupWorkLifecycle(
       } else {
         requireNotNull(coverLifecycle.computeCover(book.id)) { "Book became ineligible during cover analysis" }
         exactDuplicateLifecycle.refreshForBook(book.id)
-        coverLifecycle.refreshCandidatesForBook(book.id).forEach { (low, high) ->
+        (coverLifecycle.refreshCandidatesForBook(book.id) + deepVerificationLifecycle.contentCandidates(book)).distinct().forEach { (low, high) ->
           dedupRepository.enqueueWork(
             id = TsidCreator.getTsid256().toString(),
             libraryId = work.libraryId,

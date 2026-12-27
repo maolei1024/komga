@@ -2,8 +2,10 @@ package org.gotson.komga.interfaces.api.rest
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.swagger.v3.oas.annotations.Operation
+import org.gotson.komga.infrastructure.content.ContentMemory
 import org.gotson.komga.infrastructure.gorse.GorseClient
 import org.gotson.komga.infrastructure.gorse.GorsePreferenceService
+import org.gotson.komga.infrastructure.gorse.GorseRecommendation
 import org.gotson.komga.infrastructure.gorse.GorseSettingsProvider
 import org.gotson.komga.infrastructure.security.KomgaPrincipal
 import org.gotson.komga.interfaces.api.persistence.SeriesDtoRepository
@@ -30,6 +32,7 @@ class GorseRecommendationController(
   private val seriesDtoRepository: SeriesDtoRepository,
   private val preferenceService: GorsePreferenceService,
   private val recommendationMetadata: GorseRecommendationMetadata,
+  private val memory: ContentMemory,
 ) {
   @GetMapping("recommended")
   @Operation(summary = "Get recommended series from Gorse", description = "Returns series recommended by Gorse for the current user.")
@@ -59,20 +62,28 @@ class GorseRecommendationController(
         emptySet()
       }
 
-    val candidates =
-      recommendations
-        .filterNot { it.Id in dislikedSeriesIds }
-        .mapNotNull { recommendation ->
-          try {
-            seriesDtoRepository
-              .findByIdOrNull(recommendation.Id, userId)
-              ?.restrictUrl(!principal.user.isAdmin)
-              ?.let { recommendation to it }
-          } catch (e: Exception) {
-            logger.debug { "Series ${recommendation.Id} from Gorse not found in Komga" }
-            null
+    val hidden = dislikedSeriesIds + memory.excludedSeries(userId)
+    val candidates = mutableListOf<Pair<GorseRecommendation, SeriesDto>>()
+    val examined = mutableSetOf<String>()
+    var batch = recommendations
+    var fetched = 0
+    while (batch.isNotEmpty()) {
+      val previous = examined.size
+      for (recommendation in batch) {
+        if (!examined.add(recommendation.Id) || recommendation.Id in hidden) continue
+        try {
+          seriesDtoRepository.findByIdOrNull(recommendation.Id, userId)?.restrictUrl(!principal.user.isAdmin)?.let {
+            candidates.add(recommendation to it)
           }
+        } catch (e: Exception) {
+          logger.debug { "Series ${recommendation.Id} from Gorse not found in Komga" }
         }
+        if (candidates.size == RECOMMENDATION_CANDIDATE_COUNT) break
+      }
+      fetched += batch.size
+      if (examined.size == previous || candidates.size == RECOMMENDATION_CANDIDATE_COUNT || batch.size < RECOMMENDATION_CANDIDATE_COUNT || fetched >= 10000) break
+      batch = gorseClient.getRecommendations(userId, n = RECOMMENDATION_CANDIDATE_COUNT, offset = fetched)
+    }
 
     val rankedSeries =
       GorseRecommendationRanker.rank(

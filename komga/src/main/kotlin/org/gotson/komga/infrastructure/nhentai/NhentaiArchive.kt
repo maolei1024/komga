@@ -10,7 +10,6 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
-import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.time.Instant
 import java.time.ZoneOffset
 import java.util.zip.CRC32
@@ -26,7 +25,6 @@ class NhentaiArchive(
 ) {
   data class Destination(
     val path: Path,
-    val previousId: Long?,
   )
 
   // The download can contain meta.json and ComicInfo.xml. Only carry validated
@@ -176,7 +174,7 @@ class NhentaiArchive(
     return cleaned.take(end).trimEnd('.', ' ').ifBlank { "nhentai-${gallery.id}" }
   }
 
-  private fun identity(path: Path): Pair<String, Long?>? =
+  private fun sourceId(path: Path): Long? =
     try {
       ZipFile(path.toFile()).use { zip ->
         val entry = zip.getEntry("metadata.json") ?: return null
@@ -185,7 +183,7 @@ class NhentaiArchive(
         if (data.size.toLong() != entry.size) return null
         val json = mapper.readTree(data)
         val url = json.path("URL").asText(json.path("url").asText(""))
-        json.path("subtitle").asText("") to NhentaiClient.directId(url)
+        NhentaiClient.directId(url)
       }
     } catch (_: IOException) {
       null
@@ -214,10 +212,8 @@ class NhentaiArchive(
     val name = filename(gallery)
     for (candidate in listOf(name, "$name [${gallery.id}]")) {
       val file = target(library, candidate)
-      if (Files.notExists(file, NOFOLLOW_LINKS)) return Destination(file, null)
+      if (Files.notExists(file, NOFOLLOW_LINKS)) return Destination(file)
       if (!Files.isRegularFile(file, NOFOLLOW_LINKS)) throw IntakeException("无法确认现有文件")
-      val old = identity(file)
-      if (old?.first == gallery.subtitle) return Destination(file, old.second)
     }
     throw IntakeException("同名路径冲突，保留原文件")
   }
@@ -225,7 +221,7 @@ class NhentaiArchive(
   fun matches(
     file: Path,
     work: IntakeWork,
-  ): Boolean = Files.isRegularFile(file, NOFOLLOW_LINKS) && identity(file)?.second == work.id && hasher.computeHash(file) == work.checksum
+  ): Boolean = Files.isRegularFile(file, NOFOLLOW_LINKS) && sourceId(file) == work.id && hasher.computeHash(file) == work.checksum
 
   fun temporary(
     file: Path,
@@ -238,7 +234,8 @@ class NhentaiArchive(
   ) {
     val temp = temporary(file, work)
     if (!matches(temp, work)) throw IntakeException("书库临时文件校验失败")
-    Files.move(temp, file, ATOMIC_MOVE, REPLACE_EXISTING)
+    if (!Files.notExists(file, NOFOLLOW_LINKS)) throw IntakeException("目标文件已存在")
+    Files.move(temp, file, ATOMIC_MOVE)
   }
 
   companion object {

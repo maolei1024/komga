@@ -160,6 +160,13 @@ const router = new Router({
           component: () => import(/* webpackChunkName: "nhentai-intake" */ './views/NhentaiIntake.vue'),
         },
         {
+          path: '/media-management/works',
+          name: 'works',
+          meta: {navigationGroup: 'custom'},
+          beforeEnter: adminGuard,
+          component: () => import(/* webpackChunkName: "works" */ './views/WorkArchive.vue'),
+        },
+        {
           path: '/media-management/dedup',
           name: 'dedup-management',
           meta: {navigationGroup: 'custom'},

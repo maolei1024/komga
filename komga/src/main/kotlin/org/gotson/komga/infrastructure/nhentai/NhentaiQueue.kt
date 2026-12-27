@@ -50,6 +50,7 @@ data class IntakeWork(
   val target: String?,
   val checksum: String?,
   val pages: Int,
+  val force: Boolean = false,
 )
 
 @Component
@@ -59,18 +60,19 @@ class NhentaiQueue(
   fun excluded(ids: List<Long>): Set<Long> =
     ids
       .distinct()
-      .chunked(400)
+      .chunked(300)
       .flatMap { chunk ->
         val params = chunk.joinToString { "?" }
         db
           .fetch(
             """SELECT GALLERY_ID FROM NHENTAI_HISTORY WHERE GALLERY_ID IN ($params)
+           UNION SELECT GALLERY_ID FROM CONTENT_SKIPPED WHERE GALLERY_ID IN ($params)
            UNION SELECT GALLERY_ID FROM NHENTAI_ITEM WHERE GALLERY_ID IN ($params) AND STATE IN ('PENDING','WORKING','PUBLISHED')""",
-            *(chunk + chunk).toTypedArray(),
+            *(chunk + chunk + chunk).toTypedArray(),
           ).map { it.long("GALLERY_ID") }
       }.toSet()
 
-  fun known(id: Long) = db.fetchOne("SELECT 1 FROM NHENTAI_HISTORY WHERE GALLERY_ID=?", id) != null
+  fun known(id: Long) = db.fetchOne("SELECT 1 FROM NHENTAI_HISTORY WHERE GALLERY_ID=? UNION SELECT 1 FROM CONTENT_SKIPPED WHERE GALLERY_ID=?", id, id) != null
 
   fun authors(
     bookId: String?,
@@ -93,6 +95,7 @@ class NhentaiQueue(
     query: String,
     sort: String,
     ids: List<Long>,
+    force: Boolean = false,
   ): String {
     val batch = UUID.randomUUID().toString()
     db.execute(
@@ -106,7 +109,7 @@ class NhentaiQueue(
       System.currentTimeMillis(),
     )
     if (ids.isNotEmpty()) {
-      add(batch, ids.distinct().map { Candidate(it, 0) })
+      add(batch, ids.distinct().map { Candidate(it, 0) }, force)
       confirm(batch)
     }
     return batch
@@ -115,18 +118,25 @@ class NhentaiQueue(
   private fun add(
     batch: String,
     rows: List<Candidate>,
+    force: Boolean = false,
   ) {
     rows.forEach { row ->
+      val reason =
+        when {
+          db.fetchOne("SELECT 1 FROM NHENTAI_ITEM WHERE GALLERY_ID=? AND STATE IN ('PENDING','WORKING','PUBLISHED')", row.id) != null -> "QUEUED"
+          force -> null
+          db.fetchOne("SELECT 1 FROM NHENTAI_HISTORY WHERE GALLERY_ID=?", row.id) != null -> "HISTORY"
+          else -> db.fetchOne("SELECT REASON FROM CONTENT_SKIPPED WHERE GALLERY_ID=?", row.id)?.string("REASON")
+        }
       db.execute(
-        """INSERT OR IGNORE INTO NHENTAI_ITEM(BATCH_ID,GALLERY_ID,PAGES,STATE)
-           VALUES(?,?,?,CASE WHEN EXISTS (SELECT 1 FROM NHENTAI_HISTORY WHERE GALLERY_ID=?)
-           OR EXISTS (SELECT 1 FROM NHENTAI_ITEM WHERE GALLERY_ID=? AND STATE IN ('PENDING','WORKING','PUBLISHED'))
-           THEN 'SKIPPED' ELSE 'PREVIEW' END)""",
+        """INSERT OR IGNORE INTO NHENTAI_ITEM(BATCH_ID,GALLERY_ID,PAGES,STATE,FORCE_INTAKE,SKIP_REASON)
+         VALUES(?,?,?,?,?,?)""",
         batch,
         row.id,
         row.pages,
-        row.id,
-        row.id,
+        if (reason != null)"SKIPPED" else "PREVIEW",
+        force,
+        reason,
       )
     }
   }
@@ -160,10 +170,11 @@ class NhentaiQueue(
     // The partial unique index arbitrates simultaneous confirmations, including overlapping previews.
     db.execute(
       """UPDATE OR IGNORE NHENTAI_ITEM SET STATE='PENDING',ERROR=NULL WHERE BATCH_ID=? AND STATE='PREVIEW'
-         AND NOT EXISTS (SELECT 1 FROM NHENTAI_HISTORY h WHERE h.GALLERY_ID=NHENTAI_ITEM.GALLERY_ID)""",
+         AND (FORCE_INTAKE=1 OR (NOT EXISTS (SELECT 1 FROM NHENTAI_HISTORY h WHERE h.GALLERY_ID=NHENTAI_ITEM.GALLERY_ID)
+           AND NOT EXISTS (SELECT 1 FROM CONTENT_SKIPPED d WHERE d.GALLERY_ID=NHENTAI_ITEM.GALLERY_ID)))""",
       batch,
     )
-    db.execute("UPDATE NHENTAI_ITEM SET STATE='SKIPPED' WHERE BATCH_ID=? AND STATE='PREVIEW'", batch)
+    db.execute("UPDATE NHENTAI_ITEM SET STATE='SKIPPED',SKIP_REASON='KNOWN' WHERE BATCH_ID=? AND STATE='PREVIEW'", batch)
     settle(batch)
   }
 
@@ -279,6 +290,15 @@ class NhentaiQueue(
         )
       }
 
+  fun skipped(batch: String) =
+    db
+      .fetch(
+        """SELECT i.GALLERY_ID AS galleryId,coalesce(i.SKIP_REASON,'CANCELLED') AS reason, d.TITLE AS title, d.DETAIL AS detail
+    FROM NHENTAI_ITEM i LEFT JOIN CONTENT_MATCH_DECISION d ON d.GALLERY_ID=i.GALLERY_ID
+    WHERE BATCH_ID=? AND STATE='SKIPPED' ORDER BY i.rowid""",
+        batch,
+      ).intoMaps()
+
   fun hasWork(): Boolean =
     db.fetchOne(
       """SELECT 1 FROM NHENTAI_BATCH WHERE STATE IN ('RUNNING','PREPARING')
@@ -294,7 +314,7 @@ class NhentaiQueue(
   ): IntakeWork? {
     val row =
       db.fetchOne(
-        """SELECT b.*,i.GALLERY_ID,i.STATE AS PHASE,i.TARGET,i.CHECKSUM,i.PAGES
+        """SELECT b.*,i.GALLERY_ID,i.STATE AS PHASE,i.TARGET,i.CHECKSUM,i.PAGES,i.FORCE_INTAKE
          FROM NHENTAI_BATCH b LEFT JOIN NHENTAI_ITEM i ON i.BATCH_ID=b.ID AND i.STATE IN ('WORKING','PUBLISHED','PENDING')
          WHERE b.RETRY_AT<=? AND (
             (b.STATE='PREPARING' AND ?)
@@ -323,6 +343,7 @@ class NhentaiQueue(
       row.get("TARGET") as String?,
       row.get("CHECKSUM") as String?,
       row.int("PAGES"),
+      row.int("FORCE_INTAKE") == 1,
     )
   }
 
@@ -375,15 +396,17 @@ class NhentaiQueue(
     work: IntakeWork,
     bookId: String? = null,
     error: String? = null,
+    reason: String? = null,
   ) {
     db.execute(
       """UPDATE NHENTAI_ITEM SET STATE=CASE WHEN ? IS NOT NULL THEN 'DONE' WHEN ? IS NULL THEN 'SKIPPED'
-         WHEN STATE='PUBLISHED' THEN 'REGISTRATION_FAILED' ELSE 'FAILED' END,BOOK_ID=?,ERROR=?
+         WHEN STATE='PUBLISHED' THEN 'REGISTRATION_FAILED' ELSE 'FAILED' END,BOOK_ID=?,ERROR=?,SKIP_REASON=?
          WHERE BATCH_ID=? AND GALLERY_ID=? AND STATE IN ('WORKING','PUBLISHED')""",
       bookId,
       error,
       bookId,
       error,
+      reason,
       work.batch,
       work.id,
     )

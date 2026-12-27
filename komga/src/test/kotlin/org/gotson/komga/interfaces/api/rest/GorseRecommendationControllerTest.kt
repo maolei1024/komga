@@ -6,6 +6,7 @@ import io.mockk.mockk
 import io.mockk.verify
 import org.assertj.core.api.Assertions.assertThat
 import org.gotson.komga.domain.model.KomgaUser
+import org.gotson.komga.infrastructure.content.ContentMemory
 import org.gotson.komga.infrastructure.gorse.GorseClient
 import org.gotson.komga.infrastructure.gorse.GorsePreferenceService
 import org.gotson.komga.infrastructure.gorse.GorseRecommendation
@@ -26,11 +27,13 @@ class GorseRecommendationControllerTest {
   private val recommendationMetadata = mockk<GorseRecommendationMetadata>()
   private val principal = mockk<KomgaPrincipal>()
   private val user = mockk<KomgaUser>()
-  private val controller = GorseRecommendationController(gorseClient, gorseSettings, seriesDtoRepository, preferenceService, recommendationMetadata)
+  private val memory = mockk<ContentMemory>()
+  private val controller = GorseRecommendationController(gorseClient, gorseSettings, seriesDtoRepository, preferenceService, recommendationMetadata, memory)
 
   @BeforeEach
   fun setup() {
     clearMocks(gorseClient, gorseSettings, seriesDtoRepository, preferenceService, principal, user)
+    every { memory.excludedSeries("user") } returns emptySet()
     every { gorseSettings.enabled } returns true
     every { gorseSettings.tagPenaltyExponent } returns 0.0
     every { principal.user } returns user
@@ -38,6 +41,21 @@ class GorseRecommendationControllerTest {
     every { user.isAdmin } returns true
     every { preferenceService.getDislikedSeriesIds("user") } returns emptySet()
     every { recommendationMetadata.enrich(any()) } answers { firstArg() }
+  }
+
+  @Test
+  fun `top up after filtering archived works and repeated series before pagination`() {
+    val first = series()
+    val second = series()
+    val archived = (1..100).map { GorseRecommendation(Id = "old-$it", Score = 0.9) }
+    every { memory.excludedSeries("user") } returns archived.map { it.Id }.toSet()
+    every { gorseClient.getRecommendations("user", n = 100, offset = 0) } returns archived
+    every { gorseClient.getRecommendations("user", n = 100, offset = 100) } returns listOf("first", "first", "second").map { GorseRecommendation(Id = it, Score = 0.8) }
+    every { seriesDtoRepository.findByIdOrNull("first", "user") } returns first
+    every { seriesDtoRepository.findByIdOrNull("second", "user") } returns second
+    val page = controller.getRecommendedSeries(principal, page = 0, size = 10)
+    assertThat(page.content).containsExactly(first, second)
+    verify(exactly = 2) { seriesDtoRepository.findByIdOrNull(any(), "user") }
   }
 
   @Test

@@ -40,6 +40,7 @@ class NhentaiController(
     val sort: String = "popular",
     val ids: List<Long> = emptyList(),
     val allPages: Boolean = false,
+    val force: Boolean = false,
   )
 
   @ExceptionHandler(IntakeException::class)
@@ -96,13 +97,13 @@ class NhentaiController(
     @RequestBody input: CreateBatch,
   ): Map<String, String> {
     if (input.query.isBlank() || input.query.length > 500 || input.sort !in setOf("popular", "date") ||
-      input.allPages != input.ids.isEmpty() || input.ids.size > 10000 || input.ids.any { it <= 0 }
+      (input.force && input.ids.size != 1) || input.allPages != input.ids.isEmpty() || input.ids.size > 10000 || input.ids.any { it <= 0 }
     )
       throw IntakeException("请检查搜索条件和所选作品")
     val config = settings.read()
     if (!config.apiKeyConfigured || config.credentialsInvalid) throw IntakeException("请先设置有效的 API Key")
     val library = settings.library(config.libraryId)
-    return mapOf("id" to queue.create(library.id, settings.configuredMount(library), input.query.trim(), input.sort, input.ids))
+    return mapOf("id" to queue.create(library.id, settings.configuredMount(library), input.query.trim(), input.sort, input.ids, input.force))
   }
 
   @GetMapping("batches")
@@ -111,7 +112,7 @@ class NhentaiController(
   @GetMapping("batches/{id}")
   fun batch(
     @PathVariable id: String,
-  ) = mapOf("batch" to (queue.list(id).singleOrNull() ?: throw IntakeException("任务不存在", 404)), "books" to queue.books(id))
+  ) = mapOf("batch" to (queue.list(id).singleOrNull() ?: throw IntakeException("任务不存在", 404)), "books" to queue.books(id), "skipped" to queue.skipped(id))
 
   @PostMapping("batches/{id}/confirm")
   fun confirm(

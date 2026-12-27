@@ -56,30 +56,42 @@ class PageSequenceAligner(
       )
     }
 
-    val matchKinds = Array(left.size) { arrayOfNulls<MatchKind>(right.size) }
-    val scores = Array(left.size + 1) { IntArray(right.size + 1) }
-    for (leftIndex in left.indices.reversed()) {
-      for (rightIndex in right.indices.reversed()) {
-        val kind = matchKind(left[leftIndex], right[rightIndex], perceptualDistance)
-        matchKinds[leftIndex][rightIndex] = kind
-        val diagonal = kind?.let { scores[leftIndex + 1][rightIndex + 1] + it.score } ?: Int.MIN_VALUE
-        scores[leftIndex][rightIndex] = maxOf(diagonal, scores[leftIndex + 1][rightIndex], scores[leftIndex][rightIndex + 1])
+    // Two score rows and one direction byte per cell. An object matrix can
+    // exhaust the heap for long anthologies. Prefer more pages, then exact hits.
+    val directions = Array(left.size) { ByteArray(right.size) }
+    var next = IntArray(right.size + 1)
+    var row = IntArray(right.size + 1)
+    val weight = minOf(left.size, right.size) + 1
+    for (i in left.indices.reversed()) {
+      for (j in right.indices.reversed()) {
+        val hit = matchKind(left[i], right[j], perceptualDistance)
+        val diagonal = if (hit == null) -1 else next[j + 1] + weight + if (hit.exact) 1 else 0
+        val best = maxOf(diagonal, next[j], row[j + 1])
+        row[j] = best
+        directions[i][j] =
+          when (best) {
+            diagonal -> 1
+            next[j] -> 2
+            else -> 3
+          }
       }
+      val tmp = next
+      next = row
+      row = tmp
     }
-
     val matches = mutableListOf<PageMatch>()
-    var leftIndex = 0
-    var rightIndex = 0
-    while (leftIndex < left.size && rightIndex < right.size) {
-      val kind = matchKinds[leftIndex][rightIndex]
-      if (kind != null && scores[leftIndex][rightIndex] == scores[leftIndex + 1][rightIndex + 1] + kind.score) {
-        matches += PageMatch(leftIndex + 1, rightIndex + 1, kind.exact, kind.perceptualDistance)
-        leftIndex++
-        rightIndex++
-      } else if (scores[leftIndex + 1][rightIndex] >= scores[leftIndex][rightIndex + 1]) {
-        leftIndex++
-      } else {
-        rightIndex++
+    var i = 0
+    var j = 0
+    while (i < left.size && j < right.size) {
+      when (directions[i][j].toInt()) {
+        1 -> {
+          val hit = checkNotNull(matchKind(left[i], right[j], perceptualDistance))
+          matches += PageMatch(i + 1, j + 1, hit.exact, hit.perceptualDistance)
+          i++
+          j++
+        }
+        2 -> i++
+        else -> j++
       }
     }
 
@@ -122,10 +134,10 @@ class PageSequenceAligner(
     right: DedupPageFeature,
     perceptualDistance: Int,
   ): MatchKind? {
-    if (!left.exactHash.isNullOrBlank() && left.exactHash == right.exactHash) return MatchKind(exact = true, perceptualDistance = null, score = 4)
+    if (!left.exactHash.isNullOrBlank() && left.exactHash == right.exactHash) return MatchKind(exact = true, perceptualDistance = null)
     if (left.perceptualHash?.size != 32 || right.perceptualHash?.size != 32) return null
     val distance = perceptualHasher.distance(left.perceptualHash, right.perceptualHash)
-    return distance.takeIf { it <= perceptualDistance }?.let { MatchKind(exact = false, perceptualDistance = it, score = 1) }
+    return distance.takeIf { it <= perceptualDistance }?.let { MatchKind(exact = false, perceptualDistance = it) }
   }
 
   private fun classify(
@@ -211,6 +223,5 @@ class PageSequenceAligner(
   private data class MatchKind(
     val exact: Boolean,
     val perceptualDistance: Int?,
-    val score: Int,
   )
 }

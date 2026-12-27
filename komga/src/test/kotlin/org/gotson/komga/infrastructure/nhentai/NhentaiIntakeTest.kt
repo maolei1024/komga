@@ -11,11 +11,13 @@ import org.gotson.komga.domain.model.Book
 import org.gotson.komga.domain.model.BookMetadataPatchCapability
 import org.gotson.komga.domain.model.BookWithMedia
 import org.gotson.komga.domain.model.DedupLibrarySettings
+import org.gotson.komga.domain.model.DedupPageFeature
 import org.gotson.komga.domain.model.KomgaUser
 import org.gotson.komga.domain.model.Library
 import org.gotson.komga.domain.model.Media
 import org.gotson.komga.domain.model.MetadataEnrichmentProcessor
 import org.gotson.komga.domain.model.ReadProgress
+import org.gotson.komga.domain.model.UserRoles
 import org.gotson.komga.domain.persistence.BookRepository
 import org.gotson.komga.domain.persistence.DedupRepository
 import org.gotson.komga.domain.persistence.KomgaUserRepository
@@ -29,11 +31,18 @@ import org.gotson.komga.domain.service.LibraryContentLifecycle
 import org.gotson.komga.domain.service.MetadataEnrichmentLifecycle
 import org.gotson.komga.domain.service.SeriesMetadataLifecycle
 import org.gotson.komga.infrastructure.configuration.KomgaProperties
+import org.gotson.komga.infrastructure.content.CleanupChoice
+import org.gotson.komga.infrastructure.content.ContentArchive
+import org.gotson.komga.infrastructure.content.ContentJobs
+import org.gotson.komga.infrastructure.content.ContentMemory
+import org.gotson.komga.infrastructure.content.Fingerprint
+import org.gotson.komga.infrastructure.dedup.CoverPerceptualHasher
 import org.gotson.komga.infrastructure.hash.Hasher
 import org.gotson.komga.infrastructure.jooq.main.ServerSettingsDao
 import org.gotson.komga.infrastructure.metadata.enrichment.MetadataEnrichmentDictionaryService
 import org.gotson.komga.infrastructure.metadata.enrichment.MetadataEnrichmentSettingsProvider
 import org.gotson.komga.infrastructure.metadata.enrichment.MetadataEnrichmentSourceExtractor
+import org.gotson.komga.infrastructure.security.KomgaPrincipal
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
@@ -43,9 +52,11 @@ import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.core.io.buffer.DefaultDataBufferFactory
 import org.springframework.http.HttpStatus
 import org.springframework.security.test.context.support.WithMockUser
+import org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user
 import org.springframework.test.annotation.DirtiesContext
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.get
+import org.springframework.test.web.servlet.post
 import org.springframework.test.web.servlet.put
 import org.springframework.web.reactive.function.client.ClientResponse
 import org.springframework.web.reactive.function.client.WebClient
@@ -87,6 +98,9 @@ class NhentaiIntakeTest(
   @Autowired private val extractor: MetadataEnrichmentSourceExtractor,
   @Autowired private val hasher: Hasher,
   @Autowired private val archive: NhentaiArchive,
+  @Autowired private val jobs: ContentJobs,
+  @Autowired private val memory: ContentMemory,
+  @Autowired private val content: ContentArchive,
 ) {
   @MockkBean(relaxed = true)
   private lateinit var emitter: TaskEmitter
@@ -211,6 +225,7 @@ class NhentaiIntakeTest(
         },
         settings,
         dictionary,
+        content,
       )
     val now = System.currentTimeMillis()
     assertThatThrownBy { client.test() }.isInstanceOf(IntakeException::class.java)
@@ -235,7 +250,7 @@ class NhentaiIntakeTest(
   }
 
   @Test
-  fun `mocked signed CBZ goes through real analyzer enrichment overwrite and crash recovery`() {
+  fun `mocked signed CBZ goes through real analyzer enrichment collision and crash recovery`() {
     val library = Library("local", root.toUri().toURL(), emptyTrashAfterScan = true)
     libraries.insert(library)
     dedup.saveLibrarySettings(DedupLibrarySettings(library.id, enabled = true, paused = true))
@@ -268,10 +283,11 @@ class NhentaiIntakeTest(
         },
         settings,
         dictionary,
+        content,
       )
     val properties = KomgaProperties().apply { database.file = root.resolve("config/database.sqlite").toString() }
 
-    fun worker() = NhentaiWorker(settings, queue, client, archive, lifecycle, hasher, properties)
+    fun worker() = NhentaiWorker(settings, queue, client, archive, lifecycle, hasher, properties, content)
 
     fun create() = queue.create(library.id, settings.mount(library), "art", "popular", listOf(galleryId))
     val first = create()
@@ -312,26 +328,174 @@ class NhentaiIntakeTest(
     val second = create()
     worker().tick()
     assertThat(queue.list(second).single().error).isNull()
-    assertThat(books.findAll().single { it.libraryId == library.id }.id).isEqualTo(book.id)
-    assertThat(books.findByIdOrNull(book.id)?.fileHash).isNotEqualTo(book.fileHash)
+    val secondBook = books.findAll().single { it.libraryId == library.id && it.id != book.id }
+    assertThat(secondBook.path).isEqualTo(root.resolve("Title A [12]/Title A [12].cbz"))
+    assertThat(books.findByIdOrNull(book.id)?.fileHash).isEqualTo(book.fileHash)
     // Simulate process loss after atomic move but before recording history.
     db.execute("DELETE FROM NHENTAI_HISTORY WHERE GALLERY_ID=12")
     db.execute("UPDATE NHENTAI_BATCH SET STATE='RUNNING' WHERE ID=?", second)
     db.execute("UPDATE NHENTAI_ITEM SET STATE='WORKING',BOOK_ID=NULL WHERE BATCH_ID=?", second)
     worker().tick()
-    assertThat(queue.books(second).single().bookId).isEqualTo(book.id)
-    val replaced = books.findByIdOrNull(book.id)!!
-    bookLifecycle.analyzeAndPersist(replaced)
-    assertThat(enrichment.observe(book.id)).isTrue()
-    assertThat(progress.findByBookIdAndUserIdOrNull(book.id, user.id)?.page).isEqualTo(2)
-    assertThat(media.findById(book.id).pageCount).isEqualTo(2)
-    assertThat(db.fetchOne("SELECT GALLERY_ID FROM NHENTAI_LIBRARY_SOURCE WHERE BOOK_ID=?", book.id)?.get(0, Long::class.java)).isEqualTo(12)
+    assertThat(queue.books(second).single().bookId).isEqualTo(secondBook.id)
+    bookLifecycle.analyzeAndPersist(secondBook)
+    assertThat(enrichment.observe(secondBook.id)).isTrue()
+    assertThat(progress.findByBookIdAndUserIdOrNull(book.id, user.id)?.page).isEqualTo(1)
+    assertThat(media.findById(secondBook.id).pageCount).isEqualTo(2)
+    assertThat(db.fetchOne("SELECT GALLERY_ID FROM NHENTAI_LIBRARY_SOURCE WHERE BOOK_ID=?", secondBook.id)?.get(0, Long::class.java)).isEqualTo(12)
     assertThat(queue.known(11)).isTrue()
     assertThat(queue.known(12)).isTrue()
     Files.delete(book.path)
     val skipped = create()
     assertThat(queue.list(skipped).single().skipped).isEqualTo(1)
     assertThat(downloads).isEqualTo(2)
+  }
+
+  @Test
+  fun `completion survives reset and hard removal while cleanup verifies all copies before deleting`() {
+    val library = Library("memory", root.toUri().toURL())
+    libraries.insert(library)
+    val owner = KomgaUser("memory@example.org", "", roles = setOf(UserRoles.ADMIN))
+    users.insert(owner)
+    val primary = KomgaPrincipal(owner)
+    val booksToClean =
+      (1..2).map { n ->
+        val file = Files.createDirectories(root.resolve("clean" + n)).resolve("copy.cbz")
+        Files.write(file, cbz("page" + n + ".png"))
+        val book = lifecycle.registerPublishedBook(library, file, 1, hasher.computeHash(file)) {}
+        bookLifecycle.analyzeAndPersist(book)
+        content.index(book)
+        bookLifecycle.markReadProgressCompleted(book.id, owner)
+        book
+      }
+    val first = booksToClean.first()
+    assertThat(memory.excludedSeries(owner.id)).contains(first.seriesId)
+    bookLifecycle.deleteReadProgress(first, owner)
+    assertThat(memory.excludedSeries(owner.id)).contains(first.seriesId)
+    bookLifecycle.markReadProgressCompleted(first.id, owner)
+    mvc.get("/api/v1/works/cleanup") { with(user(primary)) }.andExpect {
+      status { isOk() }
+      jsonPath("$.total") { value(2) }
+      jsonPath("$.items[0].editionId") { isNotEmpty() }
+      jsonPath("$.items[0].hash") { isNotEmpty() }
+    }
+    val choices = booksToClean.map { CleanupChoice(it.id, content.edition(it.id)!!, it.fileHash) }
+    val interrupted = jobs.start(owner.id, "CLEANUP", choices)
+    db.execute("UPDATE CONTENT_JOB_ITEM SET STATE='DELETING' WHERE JOB_ID=? AND BOOK_ID=?", interrupted, first.id)
+    jobs.tick()
+    assertThat(Files.exists(first.path)).isTrue()
+    assertThatThrownBy { jobs.change(interrupted, owner.id, "retry") }.isInstanceOf(IllegalArgumentException::class.java)
+    val id = jobs.start(owner.id, "CLEANUP", choices)
+    val other = booksToClean.last().path
+    val original = Files.readAllBytes(other)
+    Files.write(other, original.copyOf().apply { this[21] = (this[21] + 1).toByte() })
+    jobs.tick()
+    assertThat(Files.exists(first.path)).isTrue()
+    assertThat(Files.exists(other)).isTrue()
+    assertThat(db.fetchOne("SELECT STATE FROM CONTENT_JOB WHERE ID=?", id)!!.get(0)).isEqualTo("FAILED")
+    Files.write(other, original)
+    jobs.change(id, owner.id, "retry")
+    jobs.tick()
+    assertThat(Files.exists(first.path)).isFalse()
+    assertThat(Files.exists(other)).isFalse()
+    val edition = choices.first().editionId
+    bookLifecycle.deleteMany(booksToClean)
+    assertThat(content.pages(edition)).hasSize(1)
+    assertThat(db.fetchOne("SELECT 1 FROM CONTENT_BLOCKER WHERE ID=?", edition)).isNotNull()
+    memory.read(owner.id, edition, false)
+    assertThat(db.fetchOne("SELECT 1 FROM CONTENT_BLOCKER WHERE ID=?", edition)).isNull()
+  }
+
+  @Test
+  fun `a different upload is blocked by a single read edition even after removal with no transitive blocking`() {
+    val library = Library("archive", root.toUri().toURL())
+    libraries.insert(library)
+    val owner = KomgaUser("works@example.org", "", roles = setOf(UserRoles.ADMIN))
+    users.insert(owner)
+
+    fun fingerprint(
+      start: Int,
+      end: Int,
+      id: Long,
+    ): Fingerprint =
+      Fingerprint(
+        "edition-$id",
+        listOf("author"),
+        id,
+        "file-$id",
+        (start..end).mapIndexed { i, n ->
+          DedupPageFeature("book", "", 1, i + 1, "body-$n", kotlin.random.Random(n).nextBytes(32), 100)
+        },
+      )
+
+    fun book(
+      id: Long,
+      start: Int,
+      end: Int,
+    ): Book {
+      val file = Files.createDirectories(root.resolve("edition$id")).resolve("book.cbz")
+      Files.write(file, cbz("p$id.png"))
+      val book = lifecycle.registerPublishedBook(library, file, 1, hasher.computeHash(file)) {}
+      content.index(book, fingerprint(start, end, id))
+      return book
+    }
+    val old = book(801, 1, 51)
+    val edition = content.edition(old.id)!!
+    val other = book(802, 1, 100)
+    val second = content.edition(other.id)!!
+    memory.read(owner.id, edition, true)
+    assertThat(memory.excludedSeries(owner.id)).contains(old.seriesId, other.seriesId)
+    assertThat(content.reviewPairs(old)).hasSize(1)
+    memory.decide(edition, second, "PARTIAL", owner.id)
+    assertThat(dedup.findPairDecisions(library.id)).hasSize(1)
+    assertThat(memory.excludedSeries(owner.id)).doesNotContain(other.seriesId)
+    bookLifecycle.deleteMany(listOf(old, other))
+    val g = Gallery(803, "translated", "translated", 100, 0, emptyList(), 0, "", 0)
+    assertThat(content.suppress(g, fingerprint(2, 101, 803))).isFalse()
+    assertThat(content.suppress(g, fingerprint(1, 100, 803))).isTrue()
+    assertThat(queue.known(803)).isTrue()
+    assertThat(db.fetchOne("SELECT 1 FROM NHENTAI_HISTORY WHERE GALLERY_ID=803")).isNull()
+    assertThat(content.suppress(g.copy(id = 804), fingerprint(52, 100, 804))).isFalse()
+    memory.read(owner.id, edition, false)
+    assertThat(queue.known(803)).isFalse()
+    assertThat(content.suppress(g, fingerprint(1, 100, 803))).isFalse()
+  }
+
+  @Test
+  fun `precheck requires all four signals and revocation survives a repeated search`() {
+    val owner = KomgaUser("signal@example.org", "", roles = setOf(UserRoles.ADMIN))
+    users.insert(owner)
+    val cover = BufferedImage(34, 32, BufferedImage.TYPE_INT_RGB)
+    for (x in 0 until 34) for (y in 0 until 32) cover.setRGB(x, y, if (x / 2 % 2 == 0) 0xffffff else 0)
+    val encoded = ByteArrayOutputStream().also { ImageIO.write(cover, "png", it) }.toByteArray()
+    val hash = CoverPerceptualHasher().hash(encoded).hash
+    for (id in listOf("version-a", "version-b", "version-c")) {
+      db.execute("INSERT INTO CONTENT_WORK(ID) VALUES(?)", id)
+      db.execute(
+        """INSERT INTO CONTENT_EDITION(ID,WORK_ID,TITLE,TITLE_KEY,AUTHORS,PAGE_COUNT,COVER)
+                 VALUES(?,?,'Volume 2','volume2','["artist"]',100,?)""",
+        id,
+        id,
+        hash,
+      )
+    }
+    memory.read(owner.id, "version-a", true)
+    val gallery = Gallery(6803, "title", "[汉化组] Volume ２", 90, 0, listOf(IntakeTag("artist", "Artist", "Artist")), 1, "", 0)
+    assertThat(content.precheck(gallery.copy(pages = 89)) { error("page mismatch") }).isFalse()
+    assertThat(content.precheck(gallery.copy(tags = emptyList())) { error("no artist") }).isFalse()
+    assertThat(content.precheck(gallery.copy(subtitle = "Volume 3")) { error("volume mismatch") }).isFalse()
+    assertThat(content.precheck(gallery) { encoded }).isTrue()
+    assertThat(queue.known(gallery.id)).isTrue()
+    mvc.post("/api/v1/works/decisions/6803/revoke") { with(user(KomgaPrincipal(owner))) }.andExpect { status { isOk() } }
+    assertThat(content.precheck(gallery) { error("revoked") }).isFalse()
+    assertThat(queue.known(gallery.id)).isFalse()
+
+    memory.decide("version-a", "version-b", "BOTH", owner.id)
+    memory.decide("version-b", "version-c", "SAME", owner.id)
+    assertThat(db.fetchOne("SELECT count(*) FROM CONTENT_BLOCKER WHERE ID LIKE 'version-%'")!!.get(0, Int::class.java)).isEqualTo(3)
+    memory.decide("version-a", "version-c", "DISTINCT", owner.id)
+    memory.merge("version-b", "version-c", automatic = true)
+    assertThat(db.fetchOne("SELECT 1 FROM CONTENT_BLOCKER WHERE ID='version-c'")).isNull()
+    assertThat(db.fetchOne("SELECT 1 FROM CONTENT_BLOCKER WHERE ID='version-b'")).isNotNull()
   }
 
   @Test
@@ -511,6 +675,7 @@ class NhentaiIntakeTest(
     },
     settings,
     dictionary,
+    content,
   )
 
   @Test
@@ -559,6 +724,7 @@ class NhentaiIntakeTest(
         },
         settings,
         dictionary,
+        content,
       )
     repeat(2) {
       val result = client.search("""artist:"A+B & C"""", "popular", 1, queue::excluded)

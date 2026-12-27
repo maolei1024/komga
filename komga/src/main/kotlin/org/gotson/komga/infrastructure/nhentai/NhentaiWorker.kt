@@ -5,6 +5,8 @@ import jakarta.annotation.PreDestroy
 import org.gotson.komga.domain.model.Library
 import org.gotson.komga.domain.service.LibraryContentLifecycle
 import org.gotson.komga.infrastructure.configuration.KomgaProperties
+import org.gotson.komga.infrastructure.content.ContentArchive
+import org.gotson.komga.infrastructure.content.Fingerprint
 import org.gotson.komga.infrastructure.hash.Hasher
 import org.springframework.boot.context.event.ApplicationReadyEvent
 import org.springframework.context.annotation.Profile
@@ -29,6 +31,7 @@ class NhentaiWorker(
   private val lifecycle: LibraryContentLifecycle,
   private val hasher: Hasher,
   properties: KomgaProperties,
+  private val content: ContentArchive,
 ) {
   private val staging =
     Path
@@ -62,13 +65,13 @@ class NhentaiWorker(
     val work = queue.next(now, valid, valid && now >= config.nextDownloadAt) ?: return
     try {
       if (work.id == null) {
-        queue.append(work, client.candidates(work.query, work.sort, work.page + 1))
+        queue.append(work, client.candidates(work.query, work.sort, work.page + 1, queue::excluded))
       } else {
         val library = settings.library(work.library)
         verifyMount(work, library)
         when {
           work.target != null -> recover(work, library)
-          queue.known(work.id) -> queue.finish(work)
+          !work.force && queue.known(work.id) -> queue.finish(work, reason = "KNOWN")
           else -> download(work, library)
         }
       }
@@ -99,7 +102,8 @@ class NhentaiWorker(
     val id = checkNotNull(work.id)
     val gallery = client.gallery(id)
     if (!queue.active(work)) return
-    if (queue.known(id)) return queue.finish(work)
+    if (!work.force && queue.known(id)) return queue.finish(work, reason = "KNOWN")
+    if (!work.force && content.precheck(gallery) { client.cover(id, false).second }) return queue.finish(work, reason = "METADATA")
     if (Files.getFileStore(library.path).usableSpace <= NhentaiClient.RESERVE) throw IntakeException("书库空间不足")
     Files.createDirectories(staging)
     // Only the single consumer owns these two local files. Reuse the names so
@@ -116,10 +120,17 @@ class NhentaiWorker(
       archive.prepare(input, output, gallery)
       val checksum = hasher.computeHash(output)
       verifyMount(work, library)
+      val fp =
+        runCatching { content.inspect(output, gallery, checksum) }.getOrElse {
+          logger.warn { "Cannot fingerprint staged CBZ, scheduling library verification: " + it.javaClass.simpleName }
+          null
+        }
+      if (!queue.active(work)) return
+      if (!work.force && fp != null && content.suppress(gallery, fp)) return queue.finish(work, reason = "CONTENT")
       val destination = archive.destination(library, gallery)
       val file = destination.path
       if (Files.getFileStore(library.path).usableSpace < Files.size(output) + NhentaiClient.RESERVE) throw IntakeException("书库空间不足")
-      if (queue.known(id)) return queue.finish(work)
+      if (!work.force && queue.known(id)) return queue.finish(work, reason = "KNOWN")
       val name = file.parent.fileName.toString()
       if (!queue.prepared(work, gallery, name, checksum)) return
       val prepared = work.copy(target = name, checksum = checksum, pages = gallery.pages)
@@ -127,10 +138,9 @@ class NhentaiWorker(
       val temp = archive.temporary(file, work)
       try {
         Files.copy(output, temp)
-        register(prepared, library, file) {
+        register(prepared, library, file, fp) {
           verifyMount(work, library)
           if (archive.destination(library, gallery) != destination) throw IntakeException("目标文件已变化")
-          destination.previousId?.let(queue::remember)
           archive.publish(file, prepared)
           queue.published(prepared)
         }
@@ -163,9 +173,11 @@ class NhentaiWorker(
     work: IntakeWork,
     library: Library,
     file: Path,
+    fp: Fingerprint? = null,
     publish: () -> Unit,
   ) {
     val book = lifecycle.registerPublishedBook(library, file, work.pages, checkNotNull(work.checksum), publish)
+    if (fp != null) content.index(book, fp, work.checksum)
     queue.finish(work, book.id)
   }
 }

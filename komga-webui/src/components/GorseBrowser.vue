@@ -61,7 +61,7 @@ export default Vue.extend({
   },
   mounted() {
     if (this.initialSeries) this.selectSeries(this.initialSeries)
-    else this.load()
+    else this.load(true)
   },
   beforeDestroy() {
     this.requestVersion++

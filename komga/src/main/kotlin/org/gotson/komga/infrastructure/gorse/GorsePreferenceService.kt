@@ -1,6 +1,7 @@
 package org.gotson.komga.infrastructure.gorse
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import org.gotson.komga.infrastructure.content.ContentMemory
 import org.gotson.komga.interfaces.api.rest.dto.GorsePreference
 import org.springframework.http.HttpStatus
 import org.springframework.stereotype.Service
@@ -17,6 +18,7 @@ private val logger = KotlinLogging.logger {}
 class GorsePreferenceService(
   private val gorseClient: GorseClient,
   private val gorseSettings: GorseSettingsProvider,
+  private val memory: ContentMemory,
 ) {
   private val locks = Array(LOCK_SEGMENTS) { ReentrantLock() }
 
@@ -79,6 +81,7 @@ class GorsePreferenceService(
           check(verified.any { it.FeedbackType == types.read }) { "Gorse read feedback verification failed" }
           completeRead?.invoke()
         }
+        memory.preference(userId, seriesId, preference)
         preference
       } catch (primary: Exception) {
         val compensationActions =

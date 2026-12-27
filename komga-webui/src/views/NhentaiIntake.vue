@@ -114,7 +114,7 @@
           <v-btn v-if="batch.state === 'READY' && batch.total" color="primary" small depressed :disabled="busy || !configured" @click="action(batch, 'confirm')">
             确认下载 {{ batch.total.toLocaleString() }} 本
           </v-btn>
-          <v-btn v-if="batch.done || batch.failed" small text color="primary" @click="openBooks(batch)">查看本批作品</v-btn>
+          <v-btn v-if="batch.done || batch.failed || batch.skipped" small text color="primary" @click="openBooks(batch)">查看本批作品</v-btn>
           <v-btn v-if="retryable(batch)" small outlined color="primary" :disabled="busy" @click="action(batch, 'retry')">重试失败项</v-btn>
           <v-btn v-if="active(batch)" small text :disabled="busy" @click="action(batch, 'cancel')">
             {{ batch.state === 'READY' && !batch.total ? '关闭' : '取消任务' }}
@@ -167,6 +167,14 @@
       <v-card>
         <v-card-title>本批作品</v-card-title>
         <v-card-text>
+          <details v-if="batchSkips.length" class="my-2">
+            <summary>已跳过 {{ batchSkips.length }} 本 · {{ skipSummary }}</summary>
+            <p class="mt-2">前往 <router-link :to="{name: 'works'}">作品档案</router-link> 查看相似匹配、撤销或强制收录。</p>
+            <div v-for="skip in batchSkips.slice((skipPage - 1) * 40, skipPage * 40)" :key="skip.galleryId" class="my-2">
+              #{{ skip.galleryId }} · {{ skipLabel(skip.reason) }} · {{ skip.title || '' }} {{ skip.detail || '' }}
+            </div>
+            <v-pagination v-if="batchSkips.length > 40" v-model="skipPage" :length="Math.ceil(batchSkips.length / 40)" :total-visible="5"/>
+          </details>
           <v-list>
             <v-list-item v-for="book in books" :key="book.id" :to="book.bookId ? {name: 'browse-book', params: {bookId: book.bookId}} : undefined">
               <v-list-item-content>
@@ -190,6 +198,7 @@
 
 <script lang="ts">
 import Vue from 'vue'
+import {Skip, skipLabel} from '@/services/content'
 import NhentaiGallery from '@/components/NhentaiGallery.vue'
 import {batchProgress, Gallery, GalleryPage, intakeApi, IntakeBatch, IntakeBook, IntakeSettings} from '@/services/nhentai'
 import {LibraryDto} from '@/types/komga-libraries'
@@ -221,9 +230,15 @@ export default Vue.extend({
     searchRequest: null as AbortController | null, targetPage: 1, scanned: 0, retryAt: 0,
     searched: false, results: [] as Gallery[], selected: [] as number[],
     detail: null as Gallery | null, detailOpen: false, detailLoading: false, detailError: '',
+    batchSkips: [] as Skip[], skipPage: 1,
     batches: [] as IntakeBatch[], books: [] as IntakeBook[], booksOpen: false,
   }),
   computed: {
+    skipSummary(): string {
+      const counts: Record<string, number> = {}
+      this.batchSkips.forEach(item => { counts[item.reason] = (counts[item.reason] || 0) + 1 })
+      return Object.keys(counts).map(reason => skipLabel(reason) + ' ' + counts[reason]).join('，')
+    },
     libraries(): LibraryDto[] { return this.$store.getters.getLibraries.filter((item: LibraryDto) => !item.unavailable && item.scanCbx) },
     libraryName(): string { return this.library(this.settings.libraryId) },
     configured(): boolean { return !!this.libraryName && this.settings.apiKeyConfigured && !this.settings.credentialsInvalid },
@@ -255,6 +270,7 @@ export default Vue.extend({
     window.clearInterval(this.timer)
   },
   methods: {
+    skipLabel,
     batchProgress,
     time(value: number): string { return new Date(value).toLocaleString() },
     library(id: string): string { return this.libraries.find(x => x.id === id)?.name || '' },
@@ -418,6 +434,8 @@ export default Vue.extend({
     async openBooks(batch: IntakeBatch) {
       try {
         const {data} = await this.$http.get(intakeApi + '/batches/' + batch.id)
+        this.batchSkips = data.skipped || []
+        this.skipPage = 1
         this.books = data.books
         this.booksOpen = true
       } catch (e) { this.error = message(e) }

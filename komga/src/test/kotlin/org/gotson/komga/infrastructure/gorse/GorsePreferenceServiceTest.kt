@@ -40,7 +40,7 @@ class GorsePreferenceServiceTest {
       stored.removeAll { old -> inserted.captured.any { it.FeedbackType == old.FeedbackType } }
       stored += inserted.captured
     }
-    service = GorsePreferenceService(client, settings)
+    service = GorsePreferenceService(client, settings, mockk(relaxed = true))
   }
 
   @Test

@@ -1,6 +1,7 @@
 package org.gotson.komga.domain.service
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import org.gotson.komga.domain.model.Book
 import org.gotson.komga.domain.model.DedupFeatureState
 import org.gotson.komga.domain.model.DedupPageFeature
 import org.gotson.komga.domain.model.DedupRelation
@@ -8,7 +9,9 @@ import org.gotson.komga.domain.model.DedupRelationType
 import org.gotson.komga.domain.persistence.BookRepository
 import org.gotson.komga.domain.persistence.DedupRepository
 import org.gotson.komga.domain.persistence.MediaRepository
-import org.gotson.komga.infrastructure.dedup.CoverPerceptualHasher
+import org.gotson.komga.infrastructure.content.ContentArchive
+import org.gotson.komga.infrastructure.content.ContentFingerprint
+import org.gotson.komga.infrastructure.content.ContentMatcher
 import org.springframework.stereotype.Service
 import java.time.LocalDateTime
 
@@ -18,8 +21,9 @@ class DedupDeepVerificationLifecycle(
   private val bookRepository: BookRepository,
   private val mediaRepository: MediaRepository,
   private val bookLifecycle: BookLifecycle,
-  private val bookAnalyzer: BookAnalyzer,
-  private val coverHasher: CoverPerceptualHasher,
+  private val fingerprints: ContentFingerprint,
+  private val content: ContentArchive,
+  private val matcher: ContentMatcher,
   private val coverLifecycle: DedupCoverLifecycle,
   private val physicalDeletionLifecycle: DedupPhysicalBookDeletionLifecycle,
   private val aligner: PageSequenceAligner,
@@ -29,6 +33,8 @@ class DedupDeepVerificationLifecycle(
     const val PAGE_FEATURE_SCHEMA_VERSION = 1
     const val CLASSIFIER_RULE_VERSION = 3
   }
+
+  fun contentCandidates(book: Book) = content.reviewPairs(book)
 
   fun verifyRelation(
     firstBookId: String,
@@ -63,6 +69,8 @@ class DedupDeepVerificationLifecycle(
     val deadline = LocalDateTime.now().plusSeconds(settings.maxDurationSeconds.toLong())
     val left = loadPageFeatures(memberIds[0], deadline)
     val right = loadPageFeatures(memberIds[1], deadline)
+    // Keep the stricter raw alignment for physical deletion suggestions.
+    val coverage = matcher.compare(left, right, common = matcher.frequent(left))
     val alignment = aligner.align(memberIds[0], left, memberIds[1], right)
     val lowGeneration = requireNotNull(coverLifecycle.currentContentGeneration(memberIds[0]))
     val highGeneration = requireNotNull(coverLifecycle.currentContentGeneration(memberIds[1]))
@@ -75,13 +83,20 @@ class DedupDeepVerificationLifecycle(
         bookHighId = memberIds[1],
         lowContentGeneration = lowGeneration,
         highContentGeneration = highGeneration,
-        type = alignment.relationType,
+        type =
+          if (alignment.relationType == DedupRelationType.NO_MATCH && coverage.informative &&
+            maxOf(coverage.alignment.coverageLeft, coverage.alignment.coverageRight) >= 0.3
+          )
+            DedupRelationType.AMBIGUOUS
+          else
+            alignment.relationType,
         coverDistance = currentRelation?.coverDistance,
         containedBookId = alignment.containedBookId,
         containerBookId = alignment.containerBookId,
         evidenceJson =
           objectMapper.writeValueAsString(
             mapOf(
+              "content" to coverage.evidence(),
               "leftPageCount" to left.size,
               "rightPageCount" to right.size,
               "coverageLeft" to alignment.coverageLeft,
@@ -128,22 +143,22 @@ class DedupDeepVerificationLifecycle(
     val existing = dedupRepository.findPageFeatures(bookId, generation, PAGE_FEATURE_SCHEMA_VERSION)
     if (existing.size == media.pageCount && existing.map { it.pageNumber } == (1..media.pageCount).toList()) return existing
 
+    val archived =
+      coverLifecycle
+        .currentSourceIdentity(bookId)
+        ?.archiveHash
+        ?.let { content.reusable(bookId, it) }
+        .orEmpty()
     val features =
-      (1..media.pageCount).map { pageNumber ->
-        check(LocalDateTime.now().isBefore(deadline)) { "Deep verification exceeded the configured run budget" }
-        val content = bookLifecycle.getBookPage(book, pageNumber).bytes
-        val page = media.pages[pageNumber - 1]
-        val perceptual = coverHasher.hash(content)
-        DedupPageFeature(
-          bookId = bookId,
-          sourceContentGeneration = generation,
-          featureSchemaVersion = PAGE_FEATURE_SCHEMA_VERSION,
-          pageNumber = pageNumber,
-          exactHash = bookAnalyzer.hashPage(page, content),
-          perceptualHash = perceptual.hash,
-          quality = perceptual.quality,
-        )
-      }
+      if (archived.isNotEmpty() && archived.size == media.pageCount)
+        archived.map { it.copy(bookId = bookId, sourceContentGeneration = generation) }
+      else
+        (1..media.pageCount).map { pageNumber ->
+          check(LocalDateTime.now().isBefore(deadline)) { "Deep verification exceeded the configured run budget" }
+          val content = bookLifecycle.getBookPage(book, pageNumber).bytes
+          val page = media.pages[pageNumber - 1]
+          fingerprints.hashPage(bookId, generation, pageNumber, page, content)
+        }
     check(coverLifecycle.currentContentGeneration(bookId) == generation) { "Book changed during page analysis" }
     dedupRepository.replacePageFeatures(bookId, generation, PAGE_FEATURE_SCHEMA_VERSION, features)
     dedupRepository.findFeature(bookId)?.let { feature ->

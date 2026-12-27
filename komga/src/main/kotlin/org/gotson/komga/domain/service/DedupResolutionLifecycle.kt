@@ -17,6 +17,7 @@ import org.gotson.komga.domain.model.DedupSourceIdentity
 import org.gotson.komga.domain.persistence.BookRepository
 import org.gotson.komga.domain.persistence.DedupRepository
 import org.gotson.komga.domain.persistence.DedupResolutionRepository
+import org.gotson.komga.infrastructure.content.ContentArchive
 import org.springframework.stereotype.Service
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -48,6 +49,7 @@ class DedupResolutionLifecycle(
   private val clusterLifecycle: DedupClusterLifecycle,
   private val taskEmitter: TaskEmitter,
   private val objectMapper: ObjectMapper,
+  private val contentArchive: ContentArchive,
 ) {
   private val leaseDuration = Duration.ofMinutes(30)
 
@@ -296,6 +298,7 @@ class DedupResolutionLifecycle(
         check(identity.archiveHashState == DedupArchiveHashState.READY && !identity.archiveHash.isNullOrBlank()) {
           "Current persisted archive hash is unavailable"
         }
+        contentArchive.index(book, expectedHash = identity.archiveHash)
         // Deep verification already read and persisted the complete archive hash. Use that
         // approved identity here; deleteVerifiedBook still hashes the live path immediately
         // before unlinking it, so the destructive boundary keeps its strong verification

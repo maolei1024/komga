@@ -368,7 +368,7 @@ class DedupResolutionLifecycleTest {
     var clusterStatus = DedupClusterStatus.UNPROCESSED
     var lastResolutionId: String? = null
     val softDeleted = mutableSetOf<String>()
-    val lifecycle = DedupResolutionLifecycle(dedup, resolutions, books, suggestions, cover, deletion, clusters, tasks, jacksonObjectMapper().findAndRegisterModules())
+    val lifecycle = DedupResolutionLifecycle(dedup, resolutions, books, suggestions, cover, deletion, clusters, tasks, jacksonObjectMapper().findAndRegisterModules(), mockk(relaxed = true))
 
     fun identityOnDisk(id: String) = DedupStrongFileIdentity(paths.getValue(id).toString(), Files.size(paths.getValue(id)), "hash-$id")
 

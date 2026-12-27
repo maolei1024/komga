@@ -30,6 +30,7 @@ import org.gotson.komga.domain.persistence.ReadListRepository
 import org.gotson.komga.domain.persistence.ReadProgressRepository
 import org.gotson.komga.domain.persistence.ThumbnailBookRepository
 import org.gotson.komga.infrastructure.configuration.KomgaSettingsProvider
+import org.gotson.komga.infrastructure.content.ContentArchive
 import org.gotson.komga.infrastructure.hash.Hasher
 import org.gotson.komga.infrastructure.hash.KoreaderHasher
 import org.gotson.komga.infrastructure.image.ImageConverter
@@ -72,6 +73,7 @@ class BookLifecycle(
   private val komgaSettingsProvider: KomgaSettingsProvider,
   @Qualifier("pdfImageType")
   private val pdfImageType: ImageType,
+  private val contentArchive: ContentArchive,
 ) {
   private val resizeTargetFormat = ImageType.JPEG
 
@@ -543,12 +545,22 @@ class BookLifecycle(
     if (book.path.notExists()) return logger.info { "Cannot delete book file, path does not exist: ${book.path}" }
     if (!book.path.isWritable()) return logger.info { "Cannot delete book file, path is not writable: ${book.path}" }
 
+    val expected =
+      if (book.path.fileName
+          .toString()
+          .endsWith(".cbz", true) && java.nio.file.Files
+          .size(book.path) > 0
+      )
+        contentArchive.index(book)
+      else
+        null
     val thumbnails =
       thumbnailBookRepository
         .findAllByBookIdAndType(book.id, setOf(ThumbnailBook.Type.SIDECAR))
         .mapNotNull { it.url?.toURI()?.toPath() }
         .filter { it.exists() && it.isWritable() }
 
+    if (expected != null) check(hasher.computeHash(book.path) == expected) { "文件已变更，请刷新书库" }
     if (book.path.deleteIfExists()) {
       logger.info { "Deleted file: ${book.path}" }
       historicalEventRepository.insert(HistoricalEvent.BookFileDeleted(book, "File was deleted by user request"))

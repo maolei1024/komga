@@ -8,6 +8,7 @@
     <v-tabs v-model="topTab" class="top-tabs" show-arrows>
       <v-tab>{{ $t('dedup.reviewTab') }}</v-tab>
       <v-tab>{{ $t('dedup.settingsTab') }}</v-tab>
+      <v-tab>正文比对</v-tab>
     </v-tabs>
 
     <v-tabs-items v-model="topTab" class="tab-content">
@@ -131,6 +132,20 @@
           </v-simple-table>
         </section>
       </v-tab-item>
+      <v-tab-item>
+        <div class="my-4 d-flex align-center flex-wrap">
+          <v-btn-toggle mandatory dense v-model="relationFilter" @change="resetRelations">
+            <v-btn value="AUTO">自动匹配</v-btn>
+            <v-btn value="ALL">全部关系</v-btn>
+          </v-btn-toggle>
+          <v-spacer/>
+          <span>{{ relationTotal }} 对</span>
+        </div>
+        <p class="text-body-2 text--secondary">按每本书的有效正文分别计算。标为同作会共享阅读记忆，部分重叠和不同作品独立保留。这里的操作不会删除文件。</p>
+        <v-alert dense text type="error" v-if="relationError">作品关系加载失败，请重新打开或刷新页面。</v-alert>
+        <content-relations :items="relations" @changed="loadRelations"/>
+        <v-pagination v-if="relationTotal > 40" v-model="relationPage" :length="Math.ceil(relationTotal / 40)" :total-visible="6" @input="loadRelations"/>
+      </v-tab-item>
     </v-tabs-items>
 
     <DedupClusterDialog v-model="dialogOpen" :cluster-id="selectedClusterId" @resolved="removeResolvedCluster" @updated="refreshAfterAction" @notify="notify($event.text, $event.color)"/>
@@ -164,6 +179,8 @@
 
 <script lang="ts">
 import Vue from 'vue'
+import {Relation, worksApi} from '@/services/content'
+import ContentRelations from '@/components/ContentRelations.vue'
 import PageSizeSelect from '@/components/PageSizeSelect.vue'
 import DedupClusterDialog from '@/components/dedup/DedupClusterDialog.vue'
 import DedupClusterList from '@/components/dedup/DedupClusterList.vue'
@@ -181,9 +198,14 @@ const EMPTY_STATUS: DedupStatusDto = {
 
 export default Vue.extend({
   name: 'DedupManagement',
-  components: {PageSizeSelect, DedupClusterDialog, DedupClusterList},
+  components: {ContentRelations, PageSizeSelect, DedupClusterDialog, DedupClusterList},
   data: () => ({
     topTab: 0,
+    relations: [] as Relation[],
+    relationFilter: 'AUTO',
+    relationTotal: 0,
+    relationError: false,
+    relationPage: 1,
     reviewState: 'pending' as 'pending' | 'processed',
     status: {...EMPTY_STATUS} as DedupStatusDto,
     settings: {libraries: []} as DedupSettingsDto,
@@ -229,11 +251,24 @@ export default Vue.extend({
     reviewState() { this.page = 1; this.loadReview() },
     libraryId() { this.page = 1; this.loadReview() },
     page() { this.loadReview() },
-    topTab(value: number) { if (value === 1) Promise.all([this.loadSettings(), this.loadStatus()]) },
+    topTab(value: number) {
+      if (value === 1) Promise.all([this.loadSettings(), this.loadStatus()])
+      if (value === 2) this.loadRelations()
+    },
   },
   async mounted() { await Promise.all([this.loadSettings(), this.loadStatus(), this.loadReview()]) },
   beforeDestroy() { this.cancelRequest() },
   methods: {
+    resetRelations() { this.relationPage = 1; this.loadRelations() },
+    async loadRelations() {
+      this.relationError = false
+      try {
+        const {data} = await this.$http.get(worksApi + '/relations', {params: {filter: this.relationFilter, page: this.relationPage - 1}})
+        this.relations = data.items
+        this.relationTotal = data.total
+        if (!data.items.length && this.relationPage > 1) this.resetRelations()
+      } catch { this.relations = []; this.relationTotal = 0; this.relationError = true }
+    },
     resolutionCounts,
     loadReview() { return this.reviewState === 'pending' ? this.loadClusters() : this.loadHistory() },
     async loadSettings() {
