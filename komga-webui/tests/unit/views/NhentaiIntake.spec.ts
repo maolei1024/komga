@@ -31,16 +31,65 @@ describe('External intake', () => {
       await flush()
       vm.query = 'artist:"test"'
       await vm.search(1, true)
+      const fillAll = wrapper.findAll('v-btn').filter(b => b.text() === '补齐全部新作').at(0)
+      expect(fillAll.attributes('disabled')).toBeUndefined()
+      await vm.create(false)
+      expect(post).not.toHaveBeenCalled()
       vm.togglePage()
       await vm.search(2, false)
+      expect(vm.someSelected).toBe(false)
+      expect(fillAll.attributes('disabled')).toBeDefined()
+      expect(wrapper.text()).toContain('只下载已选的 1 本')
+      await vm.create(true)
+      expect(post).not.toHaveBeenCalled()
       vm.togglePage()
       expect(vm.selected).toEqual([1, 2])
       await vm.create(false)
       expect(post).toHaveBeenCalledWith(intakeApi + '/batches', {ids: [1, 2], query: 'artist:"test"', sort: 'popular', allPages: false})
+      expect(fillAll.attributes('disabled')).toBeUndefined()
       vm.query = 'edited but not searched'
       await vm.create(true)
       expect(post).toHaveBeenLastCalledWith(intakeApi + '/batches', {ids: [], query: 'artist:"test"', sort: 'popular', allPages: true})
       expect(post).toHaveBeenCalledTimes(2)
+    } finally { wrapper.destroy() }
+  })
+
+  it('separates search pages and deduplicated book counts from selected downloads', async () => {
+    const full = {
+      id: 'a', query: 'art', libraryId: 'local', createdAt: 1798363080096, retryAt: 0, allPages: true,
+      state: 'PREPARING', page: 159, totalPages: 296, total: 3086, skipped: 882, pages: 98765, done: 0, failed: 0,
+    }
+    const selected = {...full, id: 'b', allPages: false, state: 'COMPLETED', page: 0, totalPages: 0, total: 25, done: 25, skipped: 0}
+    const get = jest.fn().mockResolvedValue({data: {batches: [full, selected], settings}})
+    const wrapper = mountIntake(get)
+    try {
+      await flush()
+      await wrapper.setData({tab: 1})
+      await flush()
+      const tasks = wrapper.findAll('section v-card')
+      const preview = tasks.at(0)
+      expect(preview.text()).toContain('全量补书')
+      expect(preview.text()).toContain('正在统计新作')
+      expect(preview.text()).toContain('搜索进度 159 / 296 页')
+      expect(preview.text()).toContain('已检查 3,968 本')
+      expect(preview.text()).toContain('已去重 882 本')
+      expect(preview.text()).toContain('新作 3,086 本')
+      expect(preview.text()).toContain('尚未开始下载')
+      expect(preview.text()).not.toContain('确认下载')
+      expect(preview.text()).toContain(new Date(full.createdAt).toLocaleString())
+      expect(tasks.at(1).text()).toContain('下载所选')
+      expect(tasks.at(1).text()).toContain('已入库 25 / 25 本')
+      expect(tasks.at(1).text()).not.toContain('页')
+
+      await wrapper.setData({batches: [{...full, state: 'READY'}]})
+      expect(wrapper.text()).toContain('新作共 98,765 页')
+      expect(wrapper.text()).toContain('确认下载 3,086 本')
+      expect(wrapper.text()).not.toContain('搜索进度')
+
+      await wrapper.setData({batches: [{...full, state: 'CANCELLED', total: 0, skipped: 3968}]})
+      expect(wrapper.text()).toContain('已取消')
+      expect(wrapper.text()).not.toContain('已去重')
+      expect(wrapper.text()).not.toContain('已跳过')
     } finally { wrapper.destroy() }
   })
 

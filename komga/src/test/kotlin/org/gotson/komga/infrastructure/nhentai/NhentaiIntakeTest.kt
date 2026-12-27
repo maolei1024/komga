@@ -129,6 +129,41 @@ class NhentaiIntakeTest(
   }
 
   @Test
+  @WithMockUser(roles = ["ADMIN"])
+  fun `batch list and detail preserve millisecond timestamps`() {
+    val createdAt = 1_798_363_080_096L
+    val retryAt = createdAt + 30_000L
+    val batch = queue.create("L", "disk", "query", "popular", emptyList())
+    db.execute("UPDATE NHENTAI_BATCH SET CREATED_AT=?, RETRY_AT=? WHERE ID=?", createdAt, retryAt, batch)
+
+    mvc.get("/api/v1/nhentai/batches").andExpect {
+      status { isOk() }
+      jsonPath("$.batches[0].allPages") { value(true) }
+      jsonPath("$.batches[0].createdAt") { value(createdAt) }
+      jsonPath("$.batches[0].retryAt") { value(retryAt) }
+    }
+    mvc.get("/api/v1/nhentai/batches/$batch").andExpect {
+      status { isOk() }
+      jsonPath("$.batch.allPages") { value(true) }
+      jsonPath("$.batch.createdAt") { value(createdAt) }
+      jsonPath("$.batch.retryAt") { value(retryAt) }
+    }
+  }
+
+  @Test
+  fun `cancelled previews and fully skipped selections retain their scope`() {
+    val preview = queue.create("L", "disk", "query", "popular", emptyList())
+    queue.cancel(preview)
+    queue.remember(1)
+    val selected = queue.create("L", "disk", "query", "popular", listOf(1))
+
+    val batches = queue.list().associateBy { it.id }
+    assertThat(batches.getValue(preview).allPages).isTrue()
+    assertThat(batches.getValue(selected).allPages).isFalse()
+    assertThat(batches.getValue(selected).skipped).isEqualTo(1)
+  }
+
+  @Test
   fun `overlapping snapshots only enqueue new ids once and can retry just failures`() {
     queue.remember(1)
     val batch = queue.create("L", "disk", "query", "popular", emptyList())
@@ -138,10 +173,14 @@ class NhentaiIntakeTest(
     queue.append(next(), CandidatePage(listOf(Candidate(2, 20), Candidate(3, 30)), 2))
     val ready = queue.list(batch).single()
     assertThat(ready.state).isEqualTo("READY")
+    assertThat(ready.allPages).isTrue()
+    assertThat(ready.total).isEqualTo(2)
     assertThat(ready.pages).isEqualTo(50)
     assertThat(ready.skipped).isEqualTo(1)
     val second = queue.create("L", "disk", "query", "date", listOf(2, 2))
     queue.confirm(batch)
+    assertThat(queue.list(batch).single().allPages).isTrue()
+    assertThat(queue.list(second).single().allPages).isFalse()
     assertThat(queue.list(batch).single().skipped).isEqualTo(2)
     assertThat(queue.excluded(listOf(1, 2, 3, 4))).containsExactlyInAnyOrder(1, 2, 3)
     queue.cancel(second)

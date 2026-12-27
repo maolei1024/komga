@@ -54,12 +54,13 @@
           <v-switch v-model="original" class="mt-0 pt-0" inset dense hide-details label="原文"/>
         </div>
         <div class="d-flex flex-wrap align-center actions mb-4">
-          <v-btn color="primary" depressed :disabled="!configured || !selected.length || busy || searching" @click="create(false)">
+          <v-btn color="primary" depressed :disabled="!canCreate(false)" @click="create(false)">
             下载所选{{ selected.length ? ' (' + selected.length + ')' : '' }}
           </v-btn>
-          <v-btn outlined color="primary" :disabled="!configured || busy || searching" @click="create(true)">补齐全部新作</v-btn>
+          <v-btn outlined color="primary" :disabled="!canCreate(true)" @click="create(true)">补齐全部新作</v-btn>
           <v-btn v-if="selected.length" small text @click="selected = []">清空选择</v-btn>
-          <span class="text-caption muted">全部新作会先统计所有结果页，确认后再下载。</span>
+          <span v-if="selected.length" class="text-caption muted">只下载已选的 {{ selected.length }} 本。清空选择后可补齐全部新作。</span>
+          <span v-else class="text-caption muted">全部新作会先统计所有搜索结果页，确认后再下载。</span>
         </div>
         <div v-if="!results.length && !searching" class="empty">
           <v-icon large class="mb-2">mdi-book-check-outline</v-icon>
@@ -81,7 +82,7 @@
 
     <section v-if="tab === 1">
       <div class="d-flex align-center mb-3">
-        <span class="text-caption muted">后台会自动入库并沿用现有元数据增强和内容去重设置。</span>
+        <span class="text-caption muted">自动入库时沿用现有的元数据增强和内容去重设置。</span>
         <v-spacer/>
         <v-btn icon small aria-label="刷新任务" :loading="polling" @click="refresh"><v-icon>mdi-refresh</v-icon></v-btn>
       </div>
@@ -89,20 +90,29 @@
       <v-card v-for="batch in batches" :key="batch.id" outlined class="pa-4 mb-3">
         <div class="d-flex align-start flex-wrap actions">
           <div class="flex-grow-1 task-title">
-            <div class="font-weight-medium">{{ batch.query }}</div>
-            <div class="text-caption muted">{{ time(batch.createdAt) }} · {{ library(batch.libraryId) }}</div>
+            <div class="font-weight-medium">
+              <v-chip small label outlined class="mr-2" :color="batch.allPages ? 'primary' : undefined">{{ batch.allPages ? '全量补书' : '下载所选' }}</v-chip>
+              {{ batch.query }}
+            </div>
+            <div class="text-caption muted mt-1">{{ time(batch.createdAt) }} · {{ library(batch.libraryId) }}</div>
           </div>
-          <div class="text-body-2">
-            {{ batchProgress(batch) }} · 跳过 {{ batch.skipped }}
-          </div>
+          <div class="text-body-2 font-weight-medium">{{ batchProgress(batch) }}</div>
+        </div>
+        <div v-if="preview(batch)" class="d-flex flex-wrap actions text-body-2 mt-3">
+          <span v-if="batch.totalPages && batch.state !== 'READY'">搜索进度 {{ batch.page }} / {{ batch.totalPages }} 页</span>
+          <span>已检查 {{ (batch.total + batch.skipped).toLocaleString() }} 本</span>
+          <span>已去重 {{ batch.skipped.toLocaleString() }} 本</span>
+          <span class="font-weight-medium">新作 {{ batch.total.toLocaleString() }} 本</span>
+          <span v-if="batch.state === 'READY' && batch.total">新作共 {{ batch.pages.toLocaleString() }} 页</span>
         </div>
         <v-progress-linear v-if="batch.state === 'RUNNING' || batch.state === 'PREPARING'" class="mt-3" rounded
                            :indeterminate="batch.state === 'PREPARING' && !batch.totalPages" :value="progress(batch)"/>
+        <div v-if="batch.state === 'PREPARING'" class="text-caption muted mt-2">统计完成后需确认，尚未开始下载。</div>
         <div v-if="batch.error" class="text-caption error--text mt-2">{{ batch.error }}</div>
         <div v-if="waiting(batch)" class="text-caption mt-2">预计 {{ time(waiting(batch)) }} 继续</div>
         <div class="d-flex flex-wrap actions mt-3">
           <v-btn v-if="batch.state === 'READY' && batch.total" color="primary" small depressed :disabled="busy || !configured" @click="action(batch, 'confirm')">
-            确认下载 {{ batch.total }} 本
+            确认下载 {{ batch.total.toLocaleString() }} 本
           </v-btn>
           <v-btn v-if="batch.done || batch.failed" small text color="primary" @click="openBooks(batch)">查看本批作品</v-btn>
           <v-btn v-if="retryable(batch)" small outlined color="primary" :disabled="busy" @click="action(batch, 'retry')">重试失败项</v-btn>
@@ -373,6 +383,7 @@ export default Vue.extend({
       } finally { if (this.detail?.id === item.id) this.detailLoading = false }
     },
     active(batch: IntakeBatch): boolean { return !['COMPLETED', 'CANCELLED'].includes(batch.state) },
+    preview(batch: IntakeBatch): boolean { return ['PREPARING', 'PREVIEW_FAILED', 'READY'].includes(batch.state) },
     retryable(batch: IntakeBatch): boolean { return batch.state === 'PREVIEW_FAILED' || (!this.active(batch) && batch.failed > 0) },
     waiting(batch: IntakeBatch): number {
       if (!this.active(batch) || !this.configured || batch.state === 'READY') return 0
@@ -382,12 +393,15 @@ export default Vue.extend({
     progress(batch: IntakeBatch): number {
       return batch.state === 'PREPARING' ? 100 * batch.page / Math.max(batch.totalPages, 1) : 100 * (batch.done + batch.failed) / Math.max(batch.total, 1)
     },
+    canCreate(allPages: boolean): boolean {
+      return this.configured && !this.busy && !this.searching && (allPages ? this.selected.length === 0 : this.selected.length > 0)
+    },
     async create(allPages: boolean) {
-      if (this.busy) return
+      if (!this.canCreate(allPages)) return
       this.busy = true
       this.error = ''
       try {
-        await this.$http.post(intakeApi + '/batches', {query: this.currentQuery, sort: this.currentSort, ids: allPages ? [] : this.selected, allPages})
+        await this.$http.post(intakeApi + '/batches', {query: this.currentQuery, sort: this.currentSort, ids: this.selected, allPages})
         this.selected = []
         this.tab = 1
         await this.refresh()

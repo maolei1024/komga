@@ -41,6 +41,7 @@ export interface IntakeBatch {
   id: string
   libraryId: string
   query: string
+  allPages: boolean
   state: 'PREPARING' | 'PREVIEW_FAILED' | 'READY' | 'RUNNING' | 'COMPLETED' | 'CANCELLED'
   page: number
   totalPages: number
@@ -72,9 +73,17 @@ export function artistQuery(raw: string): string {
 }
 
 export function batchProgress(batch: IntakeBatch): string {
-  if (batch.state === 'PREPARING') return batch.page ? `正在统计第 ${batch.page} / ${batch.totalPages} 页` : '正在统计新作'
+  if (batch.state === 'PREPARING') return '正在统计新作'
   if (batch.state === 'PREVIEW_FAILED') return '统计失败'
-  if (batch.state === 'READY') return `待确认 · ${batch.total} 本 · 共 ${batch.pages.toLocaleString()} 页`
-  const prefix = batch.state === 'CANCELLED' ? '已取消 · ' : ''
-  return `${prefix}已入库 ${batch.done} / ${batch.total}` + (batch.failed ? ` · 失败 ${batch.failed}` : '')
+  if (batch.state === 'READY') return batch.total ? '待确认下载' : '没有新作'
+  const parts: string[] = []
+  if (batch.state === 'CANCELLED') {
+    parts.push('已取消')
+    if (batch.done) parts.push(`已入库 ${batch.done.toLocaleString()} 本`)
+  } else {
+    if (batch.total) parts.push(`已入库 ${batch.done.toLocaleString()} / ${batch.total.toLocaleString()} 本`)
+    if (batch.skipped) parts.push(`已跳过 ${batch.skipped.toLocaleString()} 本`)
+  }
+  if (batch.failed) parts.push(`失败 ${batch.failed.toLocaleString()} 本`)
+  return parts.join(' · ')
 }

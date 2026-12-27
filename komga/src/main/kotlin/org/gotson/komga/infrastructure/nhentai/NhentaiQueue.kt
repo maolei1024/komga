@@ -1,7 +1,9 @@
 package org.gotson.komga.infrastructure.nhentai
 
+import org.gotson.komga.jooq.main.Tables
 import org.jooq.DSLContext
 import org.jooq.Record
+import org.jooq.impl.SQLDataType
 import org.springframework.stereotype.Component
 import org.springframework.transaction.annotation.Transactional
 import java.util.UUID
@@ -21,7 +23,10 @@ data class IntakeBatch(
   val error: String?,
   val retryAt: Long,
   val createdAt: Long,
-)
+) {
+  // Selected batches always have items and never scan a page, even if every item is skipped.
+  val allPages: Boolean get() = page > 0 || (total == 0 && skipped == 0)
+}
 
 data class IntakeBook(
   val id: Long,
@@ -197,39 +202,56 @@ class NhentaiQueue(
     enqueue(batch)
   }
 
+  @Transactional(readOnly = true)
   fun list(id: String? = null): List<IntakeBatch> {
+    val b = Tables.NHENTAI_BATCH
+    // SQLite stores 64-bit epoch millis, but jOOQ reads declared INTEGER columns as Int by default.
+    val retryAt = b.RETRY_AT.coerce(SQLDataType.BIGINT)
+    val createdAt = b.CREATED_AT.coerce(SQLDataType.BIGINT)
+    val filter =
+      if (id == null) {
+        val recent =
+          db
+            .select(b.ID)
+            .from(b)
+            .orderBy(b.CREATED_AT.desc())
+            .limit(20)
+        val active = b.STATE.`in`("RUNNING", "PREPARING", "READY", "PREVIEW_FAILED")
+        active.or(b.ID.`in`(recent))
+      } else {
+        b.ID.eq(id)
+      }
     val rows =
-      if (id == null)
-        db.fetch(
-          """SELECT * FROM NHENTAI_BATCH WHERE STATE IN ('RUNNING','PREPARING','READY','PREVIEW_FAILED')
-           OR ID IN (SELECT ID FROM NHENTAI_BATCH ORDER BY CREATED_AT DESC LIMIT 20) ORDER BY CREATED_AT DESC""",
-        )
-      else
-        db.fetch("SELECT * FROM NHENTAI_BATCH WHERE ID=?", id)
-    return rows.map { b ->
+      db
+        .select(b.ID, b.LIBRARY_ID, b.QUERY, b.STATE, b.PAGE, b.TOTAL_PAGES, b.ERROR, retryAt, createdAt)
+        .from(b)
+        .where(filter)
+        .orderBy(b.CREATED_AT.desc())
+        .fetch()
+    return rows.map { row ->
       val count =
         db.fetchOne(
           """SELECT count(*) AS N, sum(STATE='SKIPPED') AS SKIPPED, sum(STATE='DONE') AS DONE,
            sum(STATE IN ('FAILED','REGISTRATION_FAILED')) AS FAILED,
            sum(CASE WHEN STATE!='SKIPPED' THEN PAGES ELSE 0 END) AS PAGES, max(ERROR) AS ERROR
            FROM NHENTAI_ITEM WHERE BATCH_ID=?""",
-          b.string("ID"),
+          row[b.ID],
         )!!
       IntakeBatch(
-        b.string("ID"),
-        b.string("LIBRARY_ID"),
-        b.string("QUERY"),
-        b.string("STATE"),
-        b.int("PAGE"),
-        b.int("TOTAL_PAGES"),
+        row[b.ID],
+        row[b.LIBRARY_ID],
+        row[b.QUERY],
+        row[b.STATE],
+        row[b.PAGE],
+        row[b.TOTAL_PAGES],
         count.int("N") - count.int("SKIPPED"),
         count.long("PAGES"),
         count.int("SKIPPED"),
         count.int("DONE"),
         count.int("FAILED"),
-        b.get("ERROR") as String? ?: count.get("ERROR") as String?,
-        b.long("RETRY_AT"),
-        b.long("CREATED_AT"),
+        row[b.ERROR] ?: count.get("ERROR") as String?,
+        row[retryAt],
+        row[createdAt],
       )
     }
   }
