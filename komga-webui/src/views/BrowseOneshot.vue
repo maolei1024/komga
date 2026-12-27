@@ -348,6 +348,8 @@
         </v-col>
       </v-row>
 
+      <nhentai-author-search v-if="isAdmin && book.id" :book-id="book.id"/>
+
       <v-row v-for="role in displayedRoles"
              :key="role"
              class="align-center text-caption"
@@ -549,6 +551,7 @@ import {
   SERIES_DELETED,
 } from '@/types/events'
 import Vue from 'vue'
+import NhentaiAuthorSearch from '@/components/NhentaiAuthorSearch.vue'
 import ReadListsExpansionPanels from '@/components/ReadListsExpansionPanels.vue'
 import {BookDto, BookFormat} from '@/types/komga-books'
 import {Context, ContextOrigin} from '@/types/context'
@@ -586,6 +589,7 @@ const tags = require('language-tags')
 export default Vue.extend({
   name: 'BrowseOneshot',
   components: {
+    NhentaiAuthorSearch,
     OneshotActionsMenu,
     CollectionsExpansionPanels,
     ReadMore, ToolbarSticky, ItemCard, ReadListsExpansionPanels, VueHorizontal, RtlIcon,

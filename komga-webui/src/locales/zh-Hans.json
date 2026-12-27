@@ -2,6 +2,8 @@
   "custom_development": {
     "title": "二次开发",
     "gorse_settings": "Gorse 推荐设置",
+    "nhentai_intake": "外部补书",
+    "more_by_artist": "找同作者新作",
     "metadata_enrichment": "元数据增强"
   },
   "gorse_feedback": {

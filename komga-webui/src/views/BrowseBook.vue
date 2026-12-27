@@ -283,6 +283,8 @@
         </v-row>
       </template>
 
+      <nhentai-author-search v-if="isAdmin && book.id" :book-id="book.id"/>
+
       <v-row v-for="role in displayedRoles"
              :key="role"
              class="align-center text-caption"
@@ -466,6 +468,7 @@ import {
   READPROGRESS_DELETED,
 } from '@/types/events'
 import Vue from 'vue'
+import NhentaiAuthorSearch from '@/components/NhentaiAuthorSearch.vue'
 import ReadListsExpansionPanels from '@/components/ReadListsExpansionPanels.vue'
 import {BookDto, BookFormat} from '@/types/komga-books'
 import {Context, ContextOrigin} from '@/types/context'
@@ -481,7 +484,7 @@ import {BookSearch, SearchConditionSeriesId, SearchConditionTag, SearchOperatorI
 
 export default Vue.extend({
   name: 'BrowseBook',
-  components: {ReadMore, ToolbarSticky, ItemCard, BookActionsMenu, GorseLikeButton, ReadListsExpansionPanels, VueHorizontal, RtlIcon},
+  components: {NhentaiAuthorSearch,ReadMore, ToolbarSticky, ItemCard, BookActionsMenu, GorseLikeButton, ReadListsExpansionPanels, VueHorizontal, RtlIcon},
   data: () => {
     return {
       MediaStatus,

@@ -69,6 +69,9 @@ class MetadataEnrichmentLifecycle(
         if (extracted == null) {
           false
         } else {
+          // Discovering an ID for an old library entry is a backfill. Only a
+          // change between two known gallery IDs invalidates the existing AI result.
+          val replaced = previous?.galleryId != null && extracted.galleryId != null && previous.galleryId != extracted.galleryId
           val unknown = previous?.unclassifiedTags.orEmpty()
           val unknownKeys = unknown.map { it.trim().lowercase() }.toSet()
           val source =
@@ -102,7 +105,7 @@ class MetadataEnrichmentLifecycle(
                     objectMapper.writeValueAsString(settings.tagSizeBuckets) + dictionaryService.fingerprint()
               val hash = MessageDigest.getInstance("SHA-256").digest(input.toByteArray()).joinToString("") { "%02x".format(it) }
               when {
-                current == null ->
+                current == null || replaced ->
                   MetadataEnrichmentState(
                     bookId = bookId,
                     processor = processor,
@@ -113,7 +116,7 @@ class MetadataEnrichmentLifecycle(
                         MetadataEnrichmentStatus.WAITING
                       else
                         MetadataEnrichmentStatus.STALE,
-                    revision = 1,
+                    revision = (current?.revision ?: 0L) + 1,
                     inputHash = hash,
                     inputJson = inputJson,
                   )

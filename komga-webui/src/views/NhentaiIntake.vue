@@ -1,0 +1,359 @@
+<template>
+  <v-container fluid class="intake-page pa-3 pa-sm-6">
+    <div class="d-flex align-center mb-3">
+      <div>
+        <h1 class="text-h5 font-weight-medium">外部补书</h1>
+        <div class="text-caption muted">nhentai · {{ libraryName || '尚未选择书库' }}</div>
+      </div>
+      <v-spacer/>
+      <v-btn outlined small @click="openSettings"><v-icon small left>mdi-cog-outline</v-icon>设置</v-btn>
+    </div>
+    <v-alert v-if="error" type="error" text dismissible @input="error = ''">{{ error }}</v-alert>
+    <v-alert v-if="loaded && !configured" type="info" text>
+      {{ settings.credentialsInvalid ? 'API Key 已失效，队列已暂停。' : '请配置 API Key 和目标书库。' }}
+      <v-btn text small color="primary" @click="openSettings">前往设置</v-btn>
+    </v-alert>
+    <v-tabs v-model="tab" class="mb-5">
+      <v-tab>搜索新作</v-tab>
+      <v-tab>补书任务 <v-chip v-if="activeCount" class="ml-2" x-small color="primary">{{ activeCount }}</v-chip></v-tab>
+    </v-tabs>
+
+    <section v-show="tab === 0">
+      <form class="search-bar" @submit.prevent="search(1, true)">
+        <v-text-field v-model="query" dense outlined clearable hide-details placeholder="关键词、作品 ID 或链接" aria-label="搜索作品" maxlength="500"/>
+        <v-select v-model="sort" dense outlined hide-details aria-label="排序" :items="sorts" @change="search(1, true)"/>
+        <v-btn type="submit" color="primary" depressed height="40" :disabled="!canSearch" :loading="searching">
+          <v-icon left small>mdi-magnify</v-icon>搜索
+        </v-btn>
+      </form>
+      <div v-if="!searched && !searching" class="empty">
+        <v-icon size="44" class="mb-3">mdi-book-search-outline</v-icon>
+        <div class="text-body-1 font-weight-medium">查找还没下载过的作品</div>
+        <p class="text-body-2 muted mt-2">支持站点原生查询，也可以在书籍详情页按作者搜索。</p>
+        <v-chip v-for="example in examples" :key="example" outlined small class="ma-1" @click="query = example">{{ example }}</v-chip>
+      </div>
+      <template v-if="searched">
+        <p v-if="query !== currentQuery || sort !== currentSort" class="text-caption mt-3">当前结果与补书范围仍按「{{ currentQuery }}」计算，点击搜索更新。</p>
+        <div class="d-flex align-center flex-wrap actions my-4">
+          <v-checkbox class="mt-0 pt-0" hide-details dense label="本页全选" :input-value="allSelected"
+                      :disabled="!results.length" :indeterminate="someSelected && !allSelected" @change="togglePage"/>
+          <span class="text-caption muted">本页 {{ results.length }} 本 · 已跳过 {{ skipped }} 本</span>
+          <v-spacer/>
+          <v-switch v-model="original" class="mt-0 pt-0" inset dense hide-details label="原文"/>
+        </div>
+        <div class="d-flex flex-wrap align-center actions mb-4">
+          <v-btn color="primary" depressed :disabled="!configured || !selected.length || busy || searching" @click="create(false)">
+            下载所选{{ selected.length ? ' (' + selected.length + ')' : '' }}
+          </v-btn>
+          <v-btn outlined color="primary" :disabled="!configured || busy || searching" @click="create(true)">补齐全部新作</v-btn>
+          <v-btn v-if="selected.length" small text @click="selected = []">清空选择</v-btn>
+          <span class="text-caption muted">全部新作会先统计所有结果页，确认后再下载。</span>
+        </div>
+        <div v-if="!results.length && !searching" class="empty">
+          <v-icon large class="mb-2">mdi-book-check-outline</v-icon>
+          <p>{{ skipped ? '本页作品均已下载或正在处理' : '没有找到匹配的新作' }}</p>
+        </div>
+        <div class="results" :class="{loading: searching}">
+          <nhentai-gallery v-for="item in results" :key="item.id" :gallery="item" :selected="selected.includes(item.id)"
+                           :original="original" @toggle="toggle(item.id)" @open="showDetail(item)"/>
+        </div>
+        <v-pagination v-if="totalPages > 1" class="mt-5" :value="page" :length="totalPages"
+                      :total-visible="$vuetify.breakpoint.xs ? 4 : 7" :disabled="searching" @input="search($event, false)"/>
+      </template>
+    </section>
+
+    <section v-if="tab === 1">
+      <div class="d-flex align-center mb-3">
+        <span class="text-caption muted">后台会自动入库并沿用现有元数据增强和内容去重设置。</span>
+        <v-spacer/>
+        <v-btn icon small aria-label="刷新任务" :loading="polling" @click="refresh"><v-icon>mdi-refresh</v-icon></v-btn>
+      </div>
+      <div v-if="!batches.length" class="empty">暂无补书任务</div>
+      <v-card v-for="batch in batches" :key="batch.id" outlined class="pa-4 mb-3">
+        <div class="d-flex align-start flex-wrap actions">
+          <div class="flex-grow-1 task-title">
+            <div class="font-weight-medium">{{ batch.query }}</div>
+            <div class="text-caption muted">{{ time(batch.createdAt) }} · {{ library(batch.libraryId) }}</div>
+          </div>
+          <div class="text-body-2">
+            {{ batchProgress(batch) }} · 跳过 {{ batch.skipped }}
+          </div>
+        </div>
+        <v-progress-linear v-if="batch.state === 'RUNNING' || batch.state === 'PREPARING'" class="mt-3" rounded
+                           :indeterminate="batch.state === 'PREPARING' && !batch.totalPages" :value="progress(batch)"/>
+        <div v-if="batch.error" class="text-caption error--text mt-2">{{ batch.error }}</div>
+        <div v-if="waiting(batch)" class="text-caption mt-2">预计 {{ time(waiting(batch)) }} 继续</div>
+        <div class="d-flex flex-wrap actions mt-3">
+          <v-btn v-if="batch.state === 'READY' && batch.total" color="primary" small depressed :disabled="busy || !configured" @click="action(batch, 'confirm')">
+            确认下载 {{ batch.total }} 本
+          </v-btn>
+          <v-btn v-if="batch.done || batch.failed" small text color="primary" @click="openBooks(batch)">查看本批作品</v-btn>
+          <v-btn v-if="retryable(batch)" small outlined color="primary" :disabled="busy" @click="action(batch, 'retry')">重试失败项</v-btn>
+          <v-btn v-if="active(batch)" small text :disabled="busy" @click="action(batch, 'cancel')">
+            {{ batch.state === 'READY' && !batch.total ? '关闭' : '取消任务' }}
+          </v-btn>
+        </div>
+      </v-card>
+    </section>
+
+    <v-dialog v-model="settingsOpen" max-width="490">
+      <v-card>
+        <v-card-title>补书设置</v-card-title>
+        <v-card-text>
+          <v-select v-model="draft.libraryId" :items="libraries" item-text="name" item-value="id" label="目标书库" outlined dense/>
+          <v-text-field v-model="apiKey" type="password" label="API Key" autocomplete="new-password" outlined dense
+                        :placeholder="settings.apiKeyConfigured ? '已保存，留空保持不变' : '输入 nhentai API Key'" persistent-placeholder :disabled="clearKey"/>
+          <v-checkbox v-if="settings.apiKeyConfigured" v-model="clearKey" class="mt-0" dense label="移除已保存的 Key 并暂停下载"/>
+          <v-text-field v-model.number="draft.intervalSeconds" type="number" label="下载签发间隔（秒）" outlined dense min="30" max="3600"
+                        hint="默认 35 秒。遇到限流会按来源要求自动等待。" persistent-hint/>
+          <p class="mt-4 mb-0">已下载过的作品即使被删除也会跳过。原始全名完全相同的作品会替换原文件。</p>
+          <v-alert v-if="settingsMessage" :type="testPassed ? 'success' : 'error'" dense text class="mt-3 mb-0">{{ settingsMessage }}</v-alert>
+        </v-card-text>
+        <v-card-actions>
+          <v-btn text :disabled="busy || !settings.apiKeyConfigured || !!apiKey || clearKey" @click="test">测试连接</v-btn>
+          <v-spacer/>
+          <v-btn text @click="settingsOpen = false">关闭</v-btn>
+          <v-btn color="primary" depressed :loading="busy" :disabled="(!draft.libraryId && !clearKey) || !draft.intervalSeconds" @click="save">保存</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+
+    <v-dialog v-model="detailOpen" max-width="800" scrollable>
+      <v-card v-if="detail">
+        <v-progress-linear v-if="detailLoading" indeterminate/>
+        <v-card-text class="pa-3">
+          <nhentai-gallery v-if="!detailLoading" :key="detail.id" :gallery="detail" :original="original" large/>
+          <v-skeleton-loader v-else type="image"/>
+          <p v-if="detailError" class="error--text mt-2">{{ detailError }}</p>
+        </v-card-text>
+        <v-card-actions>
+          <v-btn text @click="original = !original">{{ original ? '显示译名' : '查看原文' }}</v-btn>
+          <v-spacer/>
+          <v-btn text @click="detailOpen = false">关闭</v-btn>
+          <v-btn color="primary" depressed @click="toggle(detail.id); detailOpen = false">
+            {{ selected.includes(detail.id) ? '取消选择' : '选中' }}
+          </v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+    <v-dialog v-model="booksOpen" max-width="660" scrollable>
+      <v-card>
+        <v-card-title>本批作品</v-card-title>
+        <v-card-text>
+          <v-list>
+            <v-list-item v-for="book in books" :key="book.id" :to="book.bookId ? {name: 'browse-book', params: {bookId: book.bookId}} : undefined">
+              <v-list-item-content>
+                <v-list-item-title>{{ book.title || '#' + book.id }}</v-list-item-title>
+                <v-list-item-subtitle v-if="!book.bookId">{{ book.error || '已不在库中' }}</v-list-item-subtitle>
+              </v-list-item-content>
+              <v-icon v-if="book.bookId">mdi-chevron-right</v-icon>
+            </v-list-item>
+          </v-list>
+        </v-card-text>
+        <v-card-actions><v-spacer/><v-btn text @click="booksOpen = false">关闭</v-btn></v-card-actions>
+      </v-card>
+    </v-dialog>
+  </v-container>
+</template>
+
+<script lang="ts">
+import Vue from 'vue'
+import NhentaiGallery from '@/components/NhentaiGallery.vue'
+import {batchProgress, Gallery, GalleryPage, intakeApi, IntakeBatch, IntakeBook, IntakeSettings} from '@/services/nhentai'
+import {LibraryDto} from '@/types/komga-libraries'
+
+const message = (e: any) => e.response?.data?.message || '请求失败，请稍后重试'
+const defaults = (): IntakeSettings => ({libraryId: '', intervalSeconds: 35, apiKeyConfigured: false, credentialsInvalid: false, nextDownloadAt: 0})
+
+export default Vue.extend({
+  name: 'NhentaiIntake',
+  components: {NhentaiGallery},
+  data: () => ({
+    tab: 0, loaded: false, error: '', busy: false, polling: false, timer: 0,
+    settings: defaults(), draft: defaults(), settingsOpen: false, apiKey: '', clearKey: false, settingsMessage: '', testPassed: false,
+    query: '', sort: 'popular', currentQuery: '', currentSort: '', page: 1, totalPages: 1, skipped: 0, original: false,
+    sorts: [{text: '热门', value: 'popular'}, {text: '最新', value: 'date'}],
+    examples: ['language:chinese pages:>20', 'artist:"作者名"', 'tag:"标签名"'],
+    searching: false, searched: false, results: [] as Gallery[], selected: [] as number[],
+    detail: null as Gallery | null, detailOpen: false, detailLoading: false, detailError: '',
+    batches: [] as IntakeBatch[], books: [] as IntakeBook[], booksOpen: false,
+  }),
+  computed: {
+    libraries(): LibraryDto[] { return this.$store.getters.getLibraries.filter((item: LibraryDto) => !item.unavailable && item.scanCbx) },
+    libraryName(): string { return this.library(this.settings.libraryId) },
+    configured(): boolean { return !!this.libraryName && this.settings.apiKeyConfigured && !this.settings.credentialsInvalid },
+    canSearch(): boolean { return !!this.query?.trim() && !this.searching && !this.busy },
+    allSelected(): boolean { return !!this.results.length && this.results.every(g => this.selected.includes(g.id)) },
+    someSelected(): boolean { return this.results.some(g => this.selected.includes(g.id)) },
+    activeCount(): number { return this.batches.filter(this.active).length },
+  },
+  watch: {
+    settingsOpen(open: boolean) { if (!open) this.apiKey = '' },
+    '$route.query.q'() { this.fromRoute() },
+    tab(value: number) {
+      if (value === 1) this.refresh()
+      else if (this.searched && !this.searching) this.search(this.page, false)
+    },
+  },
+  async mounted() {
+    this.timer = window.setInterval(() => {
+      if (!document.hidden && (this.activeCount || this.tab === 1)) this.refresh()
+    }, 5000)
+    await this.refresh()
+    this.fromRoute()
+  },
+  beforeDestroy() { window.clearInterval(this.timer) },
+  methods: {
+    batchProgress,
+    time(value: number): string { return new Date(value).toLocaleString() },
+    library(id: string): string { return this.libraries.find(x => x.id === id)?.name || '' },
+    fromRoute() {
+      const q = this.$route.query.q
+      if (typeof q === 'string' && q) {
+        this.query = q
+        this.search(1, true)
+      }
+    },
+    async refresh() {
+      if (this.polling) return
+      this.polling = true
+      try {
+        const {data} = await this.$http.get(intakeApi + '/batches')
+        this.settings = data.settings
+        this.batches = data.batches
+        this.loaded = true
+      } catch (e) { this.error = message(e) } finally { this.polling = false }
+    },
+    openSettings() {
+      this.draft = {...this.settings}
+      this.apiKey = ''
+      this.clearKey = false
+      this.settingsMessage = ''
+      this.settingsOpen = true
+    },
+    async save() {
+      this.busy = true
+      try {
+        const {libraryId, intervalSeconds} = this.draft
+        const {data} = await this.$http.put(intakeApi + '/settings', {libraryId, intervalSeconds, apiKey: this.apiKey || null, clearKey: this.clearKey})
+        this.settings = data
+        this.apiKey = ''
+        this.clearKey = false
+        this.testPassed = true
+        this.settingsMessage = '已保存'
+      } catch (e) {
+        this.testPassed = false
+        this.settingsMessage = message(e)
+      } finally { this.busy = false }
+    },
+    async test() {
+      this.busy = true
+      try {
+        await this.$http.post(intakeApi + '/test')
+        this.testPassed = true
+        this.settingsMessage = '连接成功'
+      } catch (e) {
+        this.testPassed = false
+        this.settingsMessage = message(e)
+      } finally {
+        this.busy = false
+        this.refresh()
+      }
+    },
+    async search(page: number, fresh: boolean) {
+      if (this.searching || (fresh && !this.canSearch)) return
+      const query = fresh ? this.query.trim() : this.currentQuery
+      const sort = fresh ? this.sort : this.currentSort
+      this.searching = true
+      this.error = ''
+      try {
+        const {data} = await this.$http.get<GalleryPage>(intakeApi + '/search', {params: {query, sort, page}})
+        if (query !== this.currentQuery || sort !== this.currentSort) this.selected = []
+        this.currentQuery = query
+        this.currentSort = sort
+        this.page = page
+        this.results = data.results
+        this.totalPages = data.totalPages
+        this.skipped = data.skipped
+        this.searched = true
+      } catch (e) {
+        this.error = message(e)
+        if (fresh) this.searched = false
+      } finally { this.searching = false }
+    },
+    toggle(id: number) {
+      this.selected = this.selected.includes(id) ? this.selected.filter(x => x !== id) : [...this.selected, id]
+    },
+    togglePage() {
+      const ids = this.results.map(g => g.id)
+      this.selected = this.allSelected ? this.selected.filter(id => !ids.includes(id)) : [...new Set([...this.selected, ...ids])]
+    },
+    async showDetail(item: Gallery) {
+      this.detail = item
+      this.detailOpen = true
+      this.detailError = ''
+      this.detailLoading = true
+      try {
+        const {data} = await this.$http.get<Gallery>(intakeApi + '/galleries/' + item.id)
+        if (this.detail?.id === item.id) this.detail = data
+      } catch (e) {
+        if (this.detail?.id === item.id) this.detailError = message(e)
+      } finally { if (this.detail?.id === item.id) this.detailLoading = false }
+    },
+    active(batch: IntakeBatch): boolean { return !['COMPLETED', 'CANCELLED'].includes(batch.state) },
+    retryable(batch: IntakeBatch): boolean { return batch.state === 'PREVIEW_FAILED' || (!this.active(batch) && batch.failed > 0) },
+    waiting(batch: IntakeBatch): number {
+      if (!this.active(batch) || !this.configured || batch.state === 'READY') return 0
+      const until = Math.max(batch.retryAt, batch.state === 'RUNNING' ? this.settings.nextDownloadAt : 0)
+      return until > Date.now() ? until : 0
+    },
+    progress(batch: IntakeBatch): number {
+      return batch.state === 'PREPARING' ? 100 * batch.page / Math.max(batch.totalPages, 1) : 100 * (batch.done + batch.failed) / Math.max(batch.total, 1)
+    },
+    async create(allPages: boolean) {
+      if (this.busy) return
+      this.busy = true
+      this.error = ''
+      try {
+        await this.$http.post(intakeApi + '/batches', {query: this.currentQuery, sort: this.currentSort, ids: allPages ? [] : this.selected, allPages})
+        this.selected = []
+        this.tab = 1
+        await this.refresh()
+      } catch (e) { this.error = message(e) } finally { this.busy = false }
+    },
+    async action(batch: IntakeBatch, command: string) {
+      this.busy = true
+      this.error = ''
+      try {
+        await this.$http.post(intakeApi + '/batches/' + batch.id + '/' + command)
+        await this.refresh()
+      } catch (e) { this.error = message(e) } finally { this.busy = false }
+    },
+    async openBooks(batch: IntakeBatch) {
+      try {
+        const {data} = await this.$http.get(intakeApi + '/batches/' + batch.id)
+        this.books = data.books
+        this.booksOpen = true
+      } catch (e) { this.error = message(e) }
+    },
+  },
+})
+</script>
+
+<style scoped>
+.intake-page { max-width: 1540px; }
+.search-bar { display: grid; grid-template-columns: minmax(0, 1fr) 120px auto; gap: 12px; }
+.actions { gap: 10px 16px; }
+.results { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 410px), 1fr)); gap: 16px; }
+.loading { opacity: .55; pointer-events: none; }
+.empty { padding: 64px 10px; text-align: center; }
+.muted { opacity: .72; }
+.task-title { min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .search-bar { grid-template-columns: minmax(0, 1fr) auto; gap: 10px; }
+  .search-bar > :first-child { grid-column: 1 / -1; }
+  .actions { gap: 8px; }
+  .results { gap: 10px; }
+  .empty { padding: 36px 0; }
+}
+</style>

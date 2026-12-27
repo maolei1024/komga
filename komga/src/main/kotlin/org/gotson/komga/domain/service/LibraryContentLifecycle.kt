@@ -35,6 +35,7 @@ import org.springframework.context.ApplicationEventPublisher
 import org.springframework.data.domain.Pageable
 import org.springframework.stereotype.Service
 import org.springframework.transaction.support.TransactionTemplate
+import java.nio.file.Path
 import java.nio.file.Paths
 import java.time.LocalDateTime
 import kotlin.time.measureTime
@@ -66,6 +67,68 @@ class LibraryContentLifecycle(
   private val eventPublisher: ApplicationEventPublisher,
   private val thumbnailSeriesRepository: ThumbnailSeriesRepository,
 ) {
+  // Serialize the final move and registration with root scans. Never run missing-file
+  // detection, trash cleanup, or a full directory walk for a single published book.
+  @Synchronized
+  fun registerPublishedBook(
+    library: Library,
+    path: Path,
+    pageCount: Int,
+    fileHash: String,
+    publish: () -> Unit,
+  ): Book {
+    require(path.parent.parent == library.path && pageCount > 0 && fileHash.isNotBlank())
+    publish()
+    val scanned = checkNotNull(fileSystemScanner.scanFile(path))
+    val previous = bookRepository.findNotDeletedByLibraryIdAndUrlOrNull(library.id, scanned.url)
+    val book =
+      if (previous == null) {
+        val oneshot = library.oneshotsDirectory?.takeIf { it.isNotBlank() }?.let { path.parent.toString().contains(it, true) } == true
+        val seriesUrl = if (oneshot) scanned.url else path.parent.toUri().toURL()
+        val series =
+          seriesRepository.findNotDeletedByLibraryIdAndUrlOrNull(library.id, seriesUrl)
+            ?: seriesLifecycle.createSeries(
+              Series(
+                name = if (oneshot) scanned.name else path.parent.fileName.toString(),
+                url = seriesUrl,
+                libraryId = library.id,
+                fileLastModified = scanned.fileLastModified,
+                oneshot = oneshot,
+              ),
+            )
+        val added = scanned.copy(seriesId = series.id, libraryId = library.id, fileHash = fileHash, oneshot = oneshot)
+        seriesLifecycle.addBooks(series, listOf(added))
+        seriesLifecycle.sortBooks(series)
+        added
+      } else {
+        val updated =
+          previous.copy(
+            fileSize = scanned.fileSize,
+            fileLastModified = scanned.fileLastModified,
+            fileHash = fileHash,
+            fileHashKoreader = "",
+          )
+        val media = mediaRepository.findById(previous.id)
+        transactionTemplate.executeWithoutResult {
+          // The validated archive gives us the new page count. Keep the current
+          // position (or the final page for finished books) across replacements.
+          if (media.pageCount != pageCount) {
+            val progress = readProgressRepository.findAllByBookId(previous.id)
+            if (progress.isNotEmpty()) {
+              readProgressRepository.save(progress.map { it.copy(page = if (it.completed) pageCount else it.page.coerceIn(1, pageCount)) })
+            }
+          }
+          mediaRepository.update(media.copy(status = Media.Status.OUTDATED, pages = emptyList(), files = emptyList(), pageCount = pageCount))
+          bookRepository.update(updated)
+        }
+        updated
+      }
+    taskEmitter.analyzeBook(book)
+    taskEmitter.refreshSeriesMetadata(book.seriesId)
+    return book
+  }
+
+  @Synchronized
   fun scanRootFolder(
     library: Library,
     scanDeep: Boolean = false,

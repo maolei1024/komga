@@ -153,6 +153,13 @@ const router = new Router({
           component: () => import(/* webpackChunkName: "missing-posters" */ './views/MissingPosters.vue'),
         },
         {
+          path: '/media-management/nhentai',
+          name: 'nhentai-intake',
+          meta: {navigationGroup: 'custom'},
+          beforeEnter: adminGuard,
+          component: () => import(/* webpackChunkName: "nhentai-intake" */ './views/NhentaiIntake.vue'),
+        },
+        {
           path: '/media-management/dedup',
           name: 'dedup-management',
           meta: {navigationGroup: 'custom'},

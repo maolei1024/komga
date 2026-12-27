@@ -2,6 +2,8 @@
   "custom_development": {
     "title": "Custom features",
     "gorse_settings": "Gorse recommendation settings",
+    "nhentai_intake": "External import",
+    "more_by_artist": "Find more by this artist",
     "metadata_enrichment": "Metadata enrichment"
   },
   "gorse_feedback": {

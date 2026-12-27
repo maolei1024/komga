@@ -69,6 +69,37 @@ class MetadataEnrichmentLifecycleTest {
   }
 
   @Test
+  fun `backfilling an id preserves the AI title while replacing a gallery uses the new book switches`() {
+    val book = makeBook("book.cbz", id = "book")
+    every { books.findByIdOrNull("book") } returns book
+    every { media.findByIdOrNull("book") } returns Media(bookId = "book", status = Media.Status.READY)
+    every { extractor.extract(any()) } returns source.copy(galleryId = 2L)
+    every { dictionary.fingerprint() } returns "dictionary"
+    every { settings.pageSizeBuckets } returns MetadataEnrichmentSettingsProvider.DEFAULT_PAGE_SIZE_BUCKETS
+    every { settings.tagSizeBuckets } returns MetadataEnrichmentSettingsProvider.DEFAULT_TAG_SIZE_BUCKETS
+    every { settings.aiEnabled } returns true
+    every { settings.aiConfigured } returns true
+    every { settings.aiAutoOnNew } returns true
+    val existingTitle = """{"title":"Saved"}"""
+    var previous = source
+    every { states.find("book", any()) } answers {
+      MetadataEnrichmentState("book", secondArg(), MetadataEnrichmentStatus.SUCCESS, 3, "old", mapper.writeValueAsString(previous), existingTitle, 3)
+    }
+    val saved = mutableListOf<MetadataEnrichmentState>()
+    every { states.save(any<Collection<MetadataEnrichmentState>>()) } answers { saved += firstArg<Collection<MetadataEnrichmentState>>() }
+
+    assertThat(lifecycle.observe("book")).isTrue()
+    assertThat(saved.single { it.processor == MetadataEnrichmentProcessor.AI_TITLE }.resultJson).isEqualTo(existingTitle)
+    verify(exactly = 0) { tasks.enrichMetadata("book", MetadataEnrichmentProcessor.AI_TITLE, any(), any()) }
+
+    previous = source.copy(galleryId = 1L)
+    saved.clear()
+    assertThat(lifecycle.observe("book")).isTrue()
+    assertThat(saved.single { it.processor == MetadataEnrichmentProcessor.AI_TITLE }.resultJson).isNull()
+    verify(exactly = 1) { tasks.enrichMetadata("book", MetadataEnrichmentProcessor.AI_TITLE, 4, any()) }
+  }
+
+  @Test
   fun `obsolete work cannot publish a result`() {
     every { states.markRunning("book", MetadataEnrichmentProcessor.METADATA, 1) } returns false
     lifecycle.process("book", MetadataEnrichmentProcessor.METADATA, 1, 0)

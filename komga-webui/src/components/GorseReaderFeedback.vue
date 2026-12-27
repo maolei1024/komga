@@ -51,6 +51,7 @@
              @click="state.toggle(choice.value)">
         <v-icon small left>{{ choice.icon }}</v-icon>{{ $t(choice.label) }}
       </v-btn>
+      <nhentai-author-search :series-id="state.seriesId"/>
       <span v-if="state.saved" class="text-caption" role="status">{{ $t('gorse_feedback.saved') }}</span>
     </div>
   </section>
@@ -58,10 +59,12 @@
 
 <script lang="ts">
 import Vue from 'vue'
+import NhentaiAuthorSearch from '@/components/NhentaiAuthorSearch.vue'
 import {GorseReaderFeedback} from '@/services/gorse-reader-feedback'
 
 export default Vue.extend({
   name: 'GorseReaderFeedback',
+  components: {NhentaiAuthorSearch},
   props: {
     state: {type: Object as () => GorseReaderFeedback, required: true},
     disabled: {type: Boolean, default: false},
