@@ -7,6 +7,14 @@ import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import java.util.UUID
 
+// SQLite INTEGER is signed 64-bit. jOOQ infers Int for declared INTEGER in
+// plain SQL, so project wide values as text before converting to Long.
+internal const val ACTION_SELECT = """SELECT ID,STATE,EDITION_ID,TARGET_ID,BOOK_ID,TARGET_BOOK,REASON,URL,HASH,REVISION,
+  TARGET_URL,TARGET_HASH,TARGET_REVISION,MATCHED,PAGES,TARGET_PAGES,EXACT,CAST(GALLERY_ID AS TEXT) AS GALLERY_ID,
+  CAST(BYTES AS TEXT) AS BYTES,CAST(TARGET_BYTES AS TEXT) AS TARGET_BYTES FROM CONTENT_ACTION"""
+
+internal fun Record.withLongs(vararg fields: String): Map<String, Any?> = intoMap().apply { fields.forEach { field -> if (get(field) != null) put(field, longValue(field)) } }
+
 @Service
 class ContentJournal(
   private val db: DSLContext,
@@ -23,7 +31,7 @@ class ContentJournal(
 
   @Transactional
   fun keep(id: String) {
-    val row = checkNotNull(db.fetchOne("SELECT * FROM CONTENT_ACTION WHERE ID=?", id))
+    val row = checkNotNull(db.fetchOne("$ACTION_SELECT WHERE ID=?", id))
     if (row.str("STATE") == "SKIPPED") return revoke(row.longValue("GALLERY_ID"))
     check(
       db.execute(
@@ -97,7 +105,7 @@ class ContentJournal(
     choices: List<ContentChoice>,
     deletes: Set<String>,
   ) {
-    val active = db.fetch("SELECT * FROM CONTENT_ACTION WHERE STATE IN ('QUEUED','FILTERED','ERROR','UNCERTAIN','ABSENT','DELETING')").associateBy { it.str("BOOK_ID") }.toMutableMap()
+    val active = db.fetch("$ACTION_SELECT WHERE STATE IN ('QUEUED','FILTERED','ERROR','UNCERTAIN','ABSENT','DELETING')").associateBy { it.str("BOOK_ID") }.toMutableMap()
     for (choice in choices) {
       val a = choice.candidate
       val b = choice.target
@@ -150,11 +158,12 @@ class ContentJournal(
     )
   }
 
-  private val fields = """ID AS id, RUN_ID AS runId, BOOK_ID AS bookId, TARGET_BOOK AS targetBook, GALLERY_ID AS galleryId, TITLE AS title,
+  private val fields = """ID AS id, RUN_ID AS runId, BOOK_ID AS bookId, TARGET_BOOK AS targetBook, CAST(GALLERY_ID AS TEXT) AS galleryId, TITLE AS title,
     TARGET_TITLE AS targetTitle, STATE AS state, REASON AS reason, MATCHED AS matched, PAGES AS pages, TARGET_PAGES AS targetPages,
-    EXACT AS exact, BYTES AS bytes, ERROR AS error, CREATED_AT AS createdAt, UPDATED_AT AS updatedAt"""
+    EXACT AS exact, CAST(BYTES AS TEXT) AS bytes, ERROR AS error,
+    strftime('%Y-%m-%dT%H:%M:%SZ',CREATED_AT) AS createdAt,strftime('%Y-%m-%dT%H:%M:%SZ',UPDATED_AT) AS updatedAt"""
 
-  fun detail(id: String) = db.fetchOne("SELECT " + fields + " FROM CONTENT_ACTION WHERE ID=?", id)?.intoMap()
+  fun detail(id: String) = db.fetchOne("SELECT " + fields + " FROM CONTENT_ACTION WHERE ID=?", id)?.withLongs("bytes", "galleryId")
 
   fun records(
     filter: String,
@@ -176,11 +185,11 @@ class ContentJournal(
       coalesce(sum(BOOK_ID IS NOT NULL),0) AS filtered,
       coalesce(sum(BOOK_ID IS NULL),0) AS skipped,
       coalesce(sum(STATE='DELETED'),0) AS deleted,
-      coalesce(sum(CASE WHEN STATE='DELETED' THEN BYTES ELSE 0 END),0) AS bytes,
+      CAST(coalesce(sum(CASE WHEN STATE='DELETED' THEN BYTES ELSE 0 END),0) AS TEXT) AS bytes,
       coalesce(sum(STATE IN ('ABSENT','ERROR','UNCERTAIN')),0) AS errors,
       coalesce(sum(STATE IN ('QUEUED','DELETING')),0) AS pending FROM CONTENT_ACTION""",
       )!!
     val data = db.fetch("SELECT " + fields + " FROM CONTENT_ACTION WHERE " + where + " ORDER BY UPDATED_AT DESC,rowid DESC LIMIT ? OFFSET ?", *params, limit, page.coerceAtLeast(0).toLong() * limit)
-    return mapOf("items" to data.intoMaps(), "stats" to counts.intoMap(), "total" to db.fetchOne("SELECT count(*) AS N FROM CONTENT_ACTION WHERE " + where, *params)!!.num("N"))
+    return mapOf("items" to data.map { it.withLongs("bytes", "galleryId") }, "stats" to counts.withLongs("bytes"), "total" to db.fetchOne("SELECT count(*) AS N FROM CONTENT_ACTION WHERE " + where, *params)!!.num("N"))
   }
 }

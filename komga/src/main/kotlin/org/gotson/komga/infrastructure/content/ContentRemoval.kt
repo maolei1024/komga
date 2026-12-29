@@ -166,7 +166,7 @@ class ContentRemoval(
     synchronized(archive) {
       db.execute("UPDATE CONTENT_ACTION SET STATE='UNCERTAIN',ERROR='删除中断，需核对文件' WHERE STATE='DELETING'")
       // Only the post-unlink callback can write ABSENT. Never unlink during recovery.
-      for (row in db.fetch("SELECT * FROM CONTENT_ACTION WHERE STATE='ABSENT'")) {
+      for (row in db.fetch("$ACTION_SELECT WHERE STATE='ABSENT'")) {
         val book = books.findByIdOrNull(row.str("BOOK_ID"))
         if (book == null || book.deletedDate != null ||
           (

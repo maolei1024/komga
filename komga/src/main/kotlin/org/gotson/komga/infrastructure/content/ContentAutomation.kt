@@ -21,7 +21,7 @@ class ContentAutomation(
   private val journal: ContentJournal,
   private val removal: ContentRemoval,
 ) {
-  private fun config() = db.fetchOne("SELECT * FROM CONTENT_AUTOMATION WHERE ID=1")
+  private fun config() = db.fetchOne("SELECT USER_ID,LIBRARY_ID,MOUNT,ENABLED,PHYSICAL,DIRTY,CAST(LAST_CHECK AS TEXT) AS LAST_CHECK FROM CONTENT_AUTOMATION WHERE ID=1")
 
   fun settings(): AutomationSettings {
     val row = config() ?: return AutomationSettings(settings.read().libraryId)
@@ -127,14 +127,14 @@ class ContentAutomation(
   fun status(id: String) =
     db
       .fetchOne(
-        """SELECT r.ID AS id,r.STATE AS state,r.CREATED_AT AS createdAt,r.FILTERED AS filtered,
-    r.CANDIDATES AS candidates,r.BYTES AS bytes,coalesce(sum(a.STATE IN ('QUEUED','DELETING')),0) AS pending,
+        """SELECT r.ID AS id,r.STATE AS state,strftime('%Y-%m-%dT%H:%M:%SZ',r.CREATED_AT) AS createdAt,r.FILTERED AS filtered,
+    r.CANDIDATES AS candidates,CAST(r.BYTES AS TEXT) AS bytes,coalesce(sum(a.STATE IN ('QUEUED','DELETING')),0) AS pending,
     coalesce(sum(a.STATE='DELETED'),0) AS deleted,
-    sum(CASE WHEN a.STATE='DELETED' THEN a.BYTES ELSE 0 END) AS freed,
+    CAST(sum(CASE WHEN a.STATE='DELETED' THEN a.BYTES ELSE 0 END) AS TEXT) AS freed,
     coalesce(sum(a.STATE IN ('ABSENT','ERROR','UNCERTAIN')),0) AS errors
     FROM CONTENT_RUN r LEFT JOIN CONTENT_ACTION a ON a.RUN_ID=r.ID WHERE r.ID=? GROUP BY r.ID""",
         id,
-      )?.intoMap()
+      )?.withLongs("bytes", "freed")
 
   fun retry(
     user: String,
@@ -174,7 +174,7 @@ class ContentAutomation(
       run(cfg.str("USER_ID"), cfg.str("LIBRARY_ID"))
     }
     if (cfg.num("PHYSICAL") != 1) return
-    val batch = db.fetch("SELECT * FROM CONTENT_ACTION WHERE STATE='QUEUED' ORDER BY rowid LIMIT 8")
+    val batch = db.fetch("$ACTION_SELECT WHERE STATE='QUEUED' ORDER BY rowid LIMIT 8")
     for (row in batch) {
       if (Thread.currentThread().isInterrupted || busy() || !removal.process(cfg, row)) break
     }

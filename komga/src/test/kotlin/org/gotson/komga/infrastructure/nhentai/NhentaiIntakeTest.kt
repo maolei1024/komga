@@ -863,6 +863,40 @@ class NhentaiIntakeTest(
     assertThat(memory.excludedSeries(owner.id)).doesNotContain(existing.seriesId, restored.seriesId)
   }
 
+  @Test
+  fun `automatic records preserve UTC timestamps large file sizes and the idle sweep deadline`() {
+    val library = Library("wide", root.toUri().toURL())
+    val owner = KomgaUser("wide@example.org", "", roles = setOf(UserRoles.ADMIN))
+    libraries.insert(library)
+    users.insert(owner)
+    val id = automation.run(owner.id, library.id, true)
+    val bytes = 3_567_890_123L
+    val date = "2026-12-29 09:39:39"
+    val utc = "2026-12-29T09:39:39Z"
+    db.execute("UPDATE CONTENT_RUN SET BYTES=?,CREATED_AT=? WHERE ID=?", bytes, date, id)
+    db.execute(
+      """INSERT INTO CONTENT_ACTION(ID,RUN_ID,TARGET_ID,TITLE,TARGET_TITLE,REASON,STATE,MATCHED,PAGES,TARGET_PAGES,EXACT,BYTES,UPDATED_AT)
+      VALUES(?,?,'version','test','copy','OVERLAP','DELETED',10,10,20,10,?,?)""",
+      id,
+      id,
+      bytes,
+      date,
+    )
+    try {
+      val result = automation.status(id)!!
+      assertThat(result["bytes"]).isEqualTo(bytes)
+      assertThat(result["freed"]).isEqualTo(bytes)
+      assertThat(result["createdAt"]).isEqualTo(utc)
+      assertThat(journal.detail(id)!!["bytes"]).isEqualTo(bytes)
+      assertThat(journal.detail(id)!!["updatedAt"]).isEqualTo(utc)
+      assertThat((journal.records("ALL", 0, 10)["stats"] as Map<*, *>)["bytes"] as Long).isGreaterThanOrEqualTo(bytes)
+      automation.tick()
+      assertThat(db.fetchOne("SELECT count(*) FROM CONTENT_RUN WHERE LIBRARY_ID=?", library.id)!!.get(0, Int::class.java)).isEqualTo(1)
+    } finally {
+      db.execute("DELETE FROM CONTENT_ACTION WHERE ID=?", id)
+    }
+  }
+
   private fun cbz(vararg names: String): ByteArray {
     val output = ByteArrayOutputStream()
     ZipOutputStream(output).use { zip ->
