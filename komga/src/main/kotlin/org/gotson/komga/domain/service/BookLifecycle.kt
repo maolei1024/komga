@@ -541,43 +541,44 @@ class BookLifecycle(
     eventPublisher.publishEvent(DomainEvent.ReadProgressChanged(progress))
   }
 
-  fun deleteBookFiles(book: Book) {
-    if (book.path.notExists()) return logger.info { "Cannot delete book file, path does not exist: ${book.path}" }
-    if (!book.path.isWritable()) return logger.info { "Cannot delete book file, path is not writable: ${book.path}" }
+  fun deleteBookFiles(book: Book): Unit =
+    synchronized(contentArchive) {
+      if (book.path.notExists()) return logger.info { "Cannot delete book file, path does not exist: ${book.path}" }
+      if (!book.path.isWritable()) return logger.info { "Cannot delete book file, path is not writable: ${book.path}" }
 
-    val expected =
-      if (book.path.fileName
-          .toString()
-          .endsWith(".cbz", true) && java.nio.file.Files
-          .size(book.path) > 0
-      )
-        contentArchive.index(book)
-      else
-        null
-    val thumbnails =
-      thumbnailBookRepository
-        .findAllByBookIdAndType(book.id, setOf(ThumbnailBook.Type.SIDECAR))
-        .mapNotNull { it.url?.toURI()?.toPath() }
-        .filter { it.exists() && it.isWritable() }
+      val expected =
+        if (book.path.fileName
+            .toString()
+            .endsWith(".cbz", true) && java.nio.file.Files
+            .size(book.path) > 0
+        )
+          contentArchive.index(book)
+        else
+          null
+      val thumbnails =
+        thumbnailBookRepository
+          .findAllByBookIdAndType(book.id, setOf(ThumbnailBook.Type.SIDECAR))
+          .mapNotNull { it.url?.toURI()?.toPath() }
+          .filter { it.exists() && it.isWritable() }
 
-    if (expected != null) check(hasher.computeHash(book.path) == expected) { "文件已变更，请刷新书库" }
-    if (book.path.deleteIfExists()) {
-      logger.info { "Deleted file: ${book.path}" }
-      historicalEventRepository.insert(HistoricalEvent.BookFileDeleted(book, "File was deleted by user request"))
-    }
-    thumbnails.forEach {
-      if (it.deleteIfExists()) logger.info { "Deleted file: $it" }
-    }
-
-    if (book.path.parent
-        .listDirectoryEntries()
-        .isEmpty()
-    )
-      if (book.path.parent.deleteIfExists()) {
-        logger.info { "Deleted directory: ${book.path.parent}" }
-        historicalEventRepository.insert(HistoricalEvent.SeriesFolderDeleted(book.seriesId, book.path.parent, "Folder was deleted because it was empty"))
+      if (expected != null) check(hasher.computeHash(book.path) == expected) { "文件已变更，请刷新书库" }
+      if (book.path.deleteIfExists()) {
+        logger.info { "Deleted file: ${book.path}" }
+        historicalEventRepository.insert(HistoricalEvent.BookFileDeleted(book, "File was deleted by user request"))
+      }
+      thumbnails.forEach {
+        if (it.deleteIfExists()) logger.info { "Deleted file: $it" }
       }
 
-    softDeleteMany(listOf(book))
-  }
+      if (book.path.parent
+          .listDirectoryEntries()
+          .isEmpty()
+      )
+        if (book.path.parent.deleteIfExists()) {
+          logger.info { "Deleted directory: ${book.path.parent}" }
+          historicalEventRepository.insert(HistoricalEvent.SeriesFolderDeleted(book.seriesId, book.path.parent, "Folder was deleted because it was empty"))
+        }
+
+      softDeleteMany(listOf(book))
+    }
 }

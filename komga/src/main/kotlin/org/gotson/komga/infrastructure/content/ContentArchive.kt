@@ -16,15 +16,15 @@ data class ContentHit(
   val comparison: ContentComparison,
   val sameFile: Boolean,
   val blocked: Boolean,
-) {
-  val duplicate get() = sameFile || comparison.duplicate
-}
+)
 
 @Service
 class ContentArchive(
   private val db: DSLContext,
   private val matcher: ContentMatcher,
   private val memory: ContentMemory,
+  private val policy: ContentPolicy,
+  private val journal: ContentJournal,
   private val fingerprints: ContentFingerprint,
   private val tx: TransactionTemplate,
   private val mapper: ObjectMapper,
@@ -82,6 +82,7 @@ class ContentArchive(
         .fetch(
           """SELECT e.* FROM CONTENT_EDITION e JOIN CONTENT_BLOCKER t ON t.ID=e.ID
      WHERE TITLE_KEY=? AND COVER IS NOT NULL
+       AND EXISTS(SELECT 1 FROM CONTENT_USER_STATE u WHERE u.WORK_ID=e.WORK_ID AND (u.COMPLETED_AT IS NOT NULL OR u.PREFERENCE='DISLIKE'))
        AND NOT EXISTS (SELECT 1 FROM CONTENT_BOOK_LINK l WHERE l.EDITION_ID=e.ID AND l.STATE<>'READY')
        AND 10*abs(PAGE_COUNT-?)<=max(PAGE_COUNT,?)
        AND NOT EXISTS(SELECT 1 FROM CONTENT_MATCH_DECISION d WHERE d.GALLERY_ID=? AND d.REVOKED=1)""",
@@ -100,7 +101,10 @@ class ContentArchive(
       }
     val hash = runCatching { fingerprints.cover(bytes) }.getOrNull() ?: return false
     val hit = candidates.firstOrNull { matcher.coverMatches(it["COVER"] as ByteArray, hash) } ?: return false
-    record(gallery, null, hit.str("ID"), "METADATA", "原题、作者、页数和封面高度相似")
+    tx.executeWithoutResult {
+      record(gallery, null, hit.str("ID"), "METADATA", "原题、作者、页数和封面高度相似")
+      journal.skipped(gallery, null, EditionCopy(hit.str("ID"), hit.num("PAGE_COUNT"), title = hit.str("TITLE")), null, "METADATA")
+    }
     return true
   }
 
@@ -240,18 +244,35 @@ class ContentArchive(
     gallery: Gallery,
     fp: Fingerprint,
   ): Boolean {
+    if (revoked(gallery.id)) return false
     val matches = hits(fp, null)
-    val hit = matches.firstOrNull { it.blocked && it.duplicate } ?: return false
+    if (matches.none { it.blocked }) return false
     val id =
       tx.execute {
+        val choice = policy.evaluate(null, fp, matches).filtered[ContentPolicy.STAGED] ?: return@execute null
+        if (revoked(gallery.id)) return@execute null
         val edition = createEdition(fp.title)
         store(edition, fp, matches)
-        val c = hit.comparison
-        record(gallery, edition, hit.edition, "CONTENT", if (hit.sameFile) "文件完全相同" else "正文匹配 " + c.matched + " / " + c.leftPages.size + " 页")
+        val c = choice.evidence
+        record(gallery, edition, choice.target.id, "CONTENT", if (c.sameFile) "文件完全相同" else "正文匹配 " + c.matched + " / " + c.pages + " 页")
+        journal.skipped(gallery, edition, choice.target, c, choice.reason)
         edition
-      }!!
+      } ?: return false
     matcher.indexed(id, fp.pages)
     return true
+  }
+
+  private fun revoked(id: Long) = db.fetchOne("SELECT 1 FROM CONTENT_MATCH_DECISION WHERE GALLERY_ID=? AND REVOKED=1", id) != null
+
+  fun keepOnIntake(
+    bookId: String,
+    gallery: Long,
+    force: Boolean,
+  ) {
+    if (force || revoked(gallery)) {
+      journal.pin(checkNotNull(edition(bookId)))
+      journal.revoke(gallery)
+    }
   }
 
   @Synchronized

@@ -18,9 +18,9 @@ class ContentMatcherTest {
     }
 
   @Test
-  fun `majority is strictly directional without counting ads or matching a page twice`() {
+  fun `coverage is directional without counting ads or matching a page twice`() {
     val incoming = pages(1..100)
-    for (count in 49..51) assertThat(matcher.compare(incoming, pages(1..count), emptySet()).duplicate).isEqualTo(count > 50)
+    for (count in 29..31) assertThat(matcher.compare(incoming, pages(1..count), emptySet()).duplicate).isEqualTo(count >= 30)
     assertThat(matcher.compare(pages(1..20), incoming, emptySet()).duplicate).isTrue()
     assertThat(matcher.compare(incoming, pages(1..20), emptySet()).duplicate).isFalse()
     assertThat(matcher.compare(incoming, pages(1..50), setOf("p72")).duplicate).isTrue()

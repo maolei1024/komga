@@ -101,6 +101,13 @@ class DedupPhysicalBookDeletionLifecycle(
     book: Book,
     expected: DedupStrongFileIdentity,
     onPathAbsent: () -> Unit = {},
+  ): DedupPhysicalDeletionResult = deleteGuardedBook(book, expected, {}, onPathAbsent)
+
+  fun deleteGuardedBook(
+    book: Book,
+    expected: DedupStrongFileIdentity,
+    beforeDelete: () -> Unit,
+    onPathAbsent: () -> Unit,
   ): DedupPhysicalDeletionResult {
     val path = book.path.toAbsolutePath().normalize()
     if (path.toString() != expected.path) return conflict(DedupDeletionResultCode.GENERATION_MISMATCH, "Book path changed")
@@ -114,6 +121,7 @@ class DedupPhysicalBookDeletionLifecycle(
         return conflict(DedupDeletionResultCode.GENERATION_MISMATCH, exception.message)
       }
     if (!current.matches(expected)) return conflict(DedupDeletionResultCode.GENERATION_MISMATCH, "Live path, size, or archive hash changed")
+    beforeDelete()
     val justBeforeDelete = readStableAttributes(path)
     if (justBeforeDelete.size() != expected.size) {
       return conflict(DedupDeletionResultCode.GENERATION_MISMATCH, "File changed after final hash validation")

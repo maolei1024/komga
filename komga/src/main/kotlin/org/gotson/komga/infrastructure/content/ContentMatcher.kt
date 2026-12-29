@@ -31,7 +31,7 @@ data class ContentComparison(
   val informative: Boolean,
 ) {
   val matched get() = alignment.matches.size
-  val duplicate get() = informative && matched * 2 > leftPages.size
+  val duplicate get() = Overlap.from(this).covers(false)
   val equivalent get() = duplicate && matched == leftPages.size && matched == rightPages.size && alignment.matches.all { it.exact }
 
   fun evidence() =

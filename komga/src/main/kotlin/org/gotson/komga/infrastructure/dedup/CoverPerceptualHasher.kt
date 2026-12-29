@@ -10,6 +10,7 @@ import kotlin.math.min
 data class CoverHashResult(
   val hash: ByteArray,
   val quality: Int,
+  val shortEdge: Int = 0,
 )
 
 @Service
@@ -41,7 +42,7 @@ class CoverPerceptualHasher {
     }
 
     val quality = min(100, min(source.width, source.height) * 100 / 512)
-    return CoverHashResult(result, quality)
+    return CoverHashResult(result, quality, min(source.width, source.height))
   }
 
   fun distance(

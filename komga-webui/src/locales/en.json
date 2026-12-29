@@ -1117,7 +1117,7 @@
     "tooltip_oauth2_auto_login": "Requires a single OAuth2 provider, and 'hide login fields' enabled"
   },
   "dedup": {
-    "title": "Duplicate review",
+    "title": "Automatic deduplication log",
     "subtitle": "Review only pairs confirmed by content analysis. Mark books to remove; every unmarked book is retained.",
     "reviewTab": "Similar clusters",
     "settingsTab": "Settings",

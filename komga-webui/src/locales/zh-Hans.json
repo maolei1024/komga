@@ -1117,7 +1117,7 @@
     "tooltip_oauth2_auto_login": "需要单个 OAuth2 提供商，并启用“隐藏登录字段”"
   },
   "dedup": {
-    "title": "重复内容审核",
+    "title": "自动去重记录",
     "subtitle": "这里只展示已通过内容验证的关系。标记要删除的 Book，未标记项会自动保留。",
     "reviewTab": "相似簇审核",
     "settingsTab": "设置",

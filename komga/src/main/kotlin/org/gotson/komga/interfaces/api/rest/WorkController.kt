@@ -2,6 +2,7 @@ package org.gotson.komga.interfaces.api.rest
 
 import org.gotson.komga.infrastructure.content.CleanupChoice
 import org.gotson.komga.infrastructure.content.ContentJobs
+import org.gotson.komga.infrastructure.content.ContentJournal
 import org.gotson.komga.infrastructure.content.ContentMemory
 import org.gotson.komga.infrastructure.content.longValue
 import org.gotson.komga.infrastructure.content.num
@@ -27,6 +28,7 @@ class WorkController(
   private val db: DSLContext,
   private val jobs: ContentJobs,
   private val memory: ContentMemory,
+  private val journal: ContentJournal,
 ) {
   data class State(
     val completed: Boolean,
@@ -167,7 +169,7 @@ class WorkController(
   fun revoke(
     @PathVariable id: Long,
   ) {
-    db.execute("UPDATE CONTENT_MATCH_DECISION SET REVOKED=1 WHERE GALLERY_ID=?", id)
+    journal.revoke(id)
   }
 
   @PostMapping("index-jobs")

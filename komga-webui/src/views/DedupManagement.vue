@@ -1,421 +1,258 @@
 <template>
-  <v-container fluid class="dedup-page pa-4 pa-md-6">
-    <header class="page-header">
-      <h1>{{ $t('dedup.title') }}</h1>
-      <p>{{ $t('dedup.subtitle') }}</p>
+  <v-container fluid class="dedup pa-3 pa-sm-6">
+    <header class="line">
+      <h1 class="text-h5 font-weight-medium">{{ $t('dedup.title') }}</h1>
+      <v-spacer/>
+      <v-btn outlined small :disabled="busy || !settings.libraryId" @click="preview">
+        <v-icon left small>mdi-file-search-outline</v-icon>全库预演
+      </v-btn>
+      <v-btn icon aria-label="自动处理设置" @click="edit"><v-icon>mdi-cog-outline</v-icon></v-btn>
+      <v-btn icon aria-label="刷新记录" :loading="loading" @click="refresh"><v-icon>mdi-refresh</v-icon></v-btn>
     </header>
-
-    <v-tabs v-model="topTab" class="top-tabs" show-arrows>
-      <v-tab>{{ $t('dedup.reviewTab') }}</v-tab>
-      <v-tab>{{ $t('dedup.settingsTab') }}</v-tab>
-      <v-tab>正文比对</v-tab>
+    <div class="line mt-2 mb-5 text-body-2 text--secondary">
+      <v-icon small :color="settings.enabled ? 'success' : 'grey'">mdi-circle</v-icon>
+      {{ settings.enabled ? '自动记录已开启' : '自动处理暂停' }}
+      <span>·</span>
+      {{ settings.physical ? '复核通过后立即清理正文完全被覆盖的文件' : '物理清理已关闭' }}
+      <v-spacer/>
+      <v-btn small text :to="{name: 'works'}">作品档案<v-icon right small>mdi-arrow-right</v-icon></v-btn>
+    </div>
+    <v-alert v-if="error" dense type="error" text dismissible @input="error = ''">{{ error }}</v-alert>
+    <v-alert v-if="notice" dense type="success" text dismissible @input="notice = ''">{{ notice }}</v-alert>
+    <div class="summary mb-4">
+      <div v-for="metric in metrics" :key="metric.label">
+        <div class="text-caption text--secondary">{{ metric.label }}</div>
+        <strong class="text-h6" :class="metric.alert ? 'error--text' : ''">{{ metric.value }}</strong>
+      </div>
+    </div>
+    <v-tabs v-model="tab" show-arrows>
+      <v-tab v-for="item in filters" :key="item.id">{{ item.label }}</v-tab>
     </v-tabs>
-
-    <v-tabs-items v-model="topTab" class="tab-content">
-      <v-tab-item>
-        <section class="review-toolbar">
-          <v-btn-toggle v-model="reviewState" mandatory dense color="primary" class="state-toggle">
-            <v-btn value="pending">{{ $t('dedup.pending') }}</v-btn>
-            <v-btn value="processed">{{ $t('dedup.processed') }}</v-btn>
-          </v-btn-toggle>
+    <div class="line my-3 text-caption text--secondary">
+      <span>共 {{ total }} 条</span>
+      <span v-if="stats.pending">· 正在复核 {{ stats.pending }} 本</span>
+      <v-spacer/>
+      <span v-if="legacy">历史审核仅供查阅</span>
+      <span v-else>按最近处理时间排列</span>
+    </div>
+    <v-progress-linear v-if="loading" indeterminate height="2"/>
+    <section v-if="!total && !loading && !error" class="empty text-center text--secondary">
+      <v-icon size="36">mdi-check-circle-outline</v-icon>
+      <p class="mt-3">{{ filter === 'ERROR' ? '没有执行异常' : '暂无此类记录' }}</p>
+    </section>
+    <template v-if="legacy">
+      <article v-for="item in history" :key="item.id" class="record">
+        <div class="line text-caption">{{ date(item.completed || item.created) }} · {{ $t('dedup.mode.' + item.mode) }}</div>
+        <dedup-resolution-result :resolution="item"/>
+      </article>
+    </template>
+    <template v-else>
+      <article v-for="item in rows" :key="item.id" class="record">
+        <div class="line text-caption text--secondary">
+          <v-chip small label outlined :color="color(item)">{{ states[item.state] || item.state }}</v-chip>
+          <span>{{ reasons[item.reason] || item.reason }}</span>
+          <span v-if="item.galleryId">#{{ item.galleryId }}</span>
           <v-spacer/>
-          <v-select v-if="reviewState === 'pending'" v-model="libraryId" :items="libraryItems" clearable dense outlined hide-details :label="$t('dedup.libraryFilter')"/>
-          <span class="result-count">{{ reviewCountLabel }}</span>
-          <PageSizeSelect v-model="pageSize" :items="[20, 50, 100]"/>
-        </section>
-
-        <template v-if="reviewState === 'pending'">
-          <DedupClusterList :clusters="clusters" :loading="loadingClusters" @open="openCluster"/>
-        </template>
-        <template v-else>
-          <v-skeleton-loader v-if="loadingHistory" type="list-item-three-line@4"/>
-          <div v-else-if="resolutions.length === 0" class="history-empty">
-            <v-icon size="42" color="contrast-light-2">mdi-history</v-icon>
-            <h2>{{ $t('dedup.noHistoryTitle') }}</h2>
-            <p>{{ $t('dedup.noHistoryBody') }}</p>
-          </div>
-          <v-expansion-panels v-else flat accordion class="history-list">
-            <v-expansion-panel v-for="resolution in resolutions" :key="resolution.id">
-              <v-expansion-panel-header>
-                <div class="history-header">
-                  <div><strong>{{ formatDate(resolution.completed || resolution.created) }}</strong><span>{{ actorLabel(resolution.actorId) }}</span></div>
-                  <div class="history-tags">
-                    <v-chip small label outlined>{{ $t(`dedup.mode.${resolution.mode}`) }}</v-chip>
-                    <span>{{ $t('dedup.historyCounts', resolutionCounts(resolution)) }}</span>
-                  </div>
-                </div>
-              </v-expansion-panel-header>
-              <v-expansion-panel-content>
-                <v-simple-table dense>
-                  <thead><tr><th>{{ $t('dedup.book') }}</th><th>{{ $t('dedup.action') }}</th><th>{{ $t('dedup.path') }}</th><th>{{ $t('dedup.result') }}</th></tr></thead>
-                  <tbody>
-                    <tr v-for="member in resolution.members" :key="member.bookId">
-                      <td>{{ member.title }}</td>
-                      <td>{{ $t(`dedup.actionValue.${member.action}`) }}</td>
-                      <td class="history-path" :title="member.path">{{ member.path }}</td>
-                      <td>{{ member.lastError || member.resultCode || member.state }}</td>
-                    </tr>
-                  </tbody>
-                </v-simple-table>
-              </v-expansion-panel-content>
-            </v-expansion-panel>
-          </v-expansion-panels>
-        </template>
-
-        <div class="pagination-row">
-          <v-pagination v-if="pageCount > 1" v-model="page" :length="pageCount" :total-visible="paginationVisible"/>
+          <time>{{ date(item.updatedAt) }}</time>
         </div>
-      </v-tab-item>
-
-      <v-tab-item>
-        <section class="runtime-summary" aria-label="Dedup runtime status">
-          <div><strong>{{ status.pendingScanBooks }}</strong><span>{{ $t('dedup.pendingScans') }}</span></div>
-          <div><strong>{{ status.automaticVerificationPairs }}</strong><span>{{ $t('dedup.pendingVerifications') }}</span></div>
-          <div><strong>{{ status.unresolvedClusters }}</strong><span>{{ $t('dedup.pendingClusters') }}</span></div>
-          <div><strong>{{ status.processedResolutions }}</strong><span>{{ $t('dedup.processedTotal') }}</span></div>
-        </section>
-
-        <div class="settings-heading">
-          <div><h2>{{ $t('dedup.scanSettings') }}</h2><p>{{ $t('dedup.settingsHelp') }}</p></div>
-          <v-btn outlined :loading="scanning" :disabled="status.enabledLibraries === 0" @click="requestScan">
-            <v-icon left>mdi-radar</v-icon>{{ $t('dedup.scanNow') }}
+        <div class="comparison my-3">
+          <div v-for="side in sides(item)" :key="side.label" class="book">
+            <div class="text-caption text--secondary">{{ side.label }}</div>
+            <div class="font-weight-medium book-title">{{ side.title }}</div>
+            <template v-if="item.matched">
+              <div class="line text-caption mt-2">
+                <v-progress-linear :value="percent(item.matched, side.pages)" rounded height="5"/>
+                <span>{{ item.matched }}/{{ side.pages }} 页 · {{ percent(item.matched, side.pages) }}%</span>
+              </div>
+            </template>
+          </div>
+        </div>
+        <div v-if="item.error" class="error--text text-body-2 mb-2">{{ item.error }}</div>
+        <div class="line text-caption text--secondary">
+          <span v-if="item.matched">精确匹配 {{ item.exact }} 页 · 画面匹配 {{ item.matched - item.exact }} 页</span>
+          <span v-else>{{ item.reason === 'METADATA' ? '原题、作者、页数与封面匹配' : '已确认同一作品' }}</span>
+          <span v-if="item.bytes">· {{ formatSize(item.bytes) }}</span>
+          <v-spacer/>
+          <v-btn v-if="['QUEUED','ERROR','FILTERED','SKIPPED'].includes(item.state)" small text color="primary" :disabled="busy" @click="keep(item)">
+            {{ item.state === 'SKIPPED' ? '撤销跳过' : '撤销并保留' }}
           </v-btn>
+          <v-btn v-if="item.state === 'ERROR' && settings.physical" small text :disabled="busy" @click="retry = item">重新评估</v-btn>
+          <v-btn v-if="item.galleryId && ['DELETED','SKIPPED'].includes(item.state)" small outlined :disabled="busy" @click="forceId = item.galleryId">强制重新收录</v-btn>
         </div>
-
-        <v-alert v-if="settings.libraries.length === 0" type="info" text>{{ $t('dedup.noLibraries') }}</v-alert>
-        <div v-for="library in settings.libraries" :key="library.libraryId" class="library-settings">
-          <div class="library-settings-title">
-            <strong>{{ library.libraryName }}</strong>
-            <v-switch v-model="library.enabled" dense hide-details :label="$t('dedup.enabled')" @change="settingsDirty = true"/>
-          </div>
-          <div class="settings-grid">
-            <v-select v-model="library.scanInterval" :items="intervalItems" dense outlined hide-details :label="$t('dedup.scanInterval')" :disabled="!library.enabled" @change="settingsDirty = true"/>
-            <v-text-field v-model.number="library.batchSize" type="number" min="1" max="10000" dense outlined hide-details :label="$t('dedup.batchSize')" :disabled="!library.enabled" @input="settingsDirty = true"/>
-            <v-text-field v-model.number="library.coverCandidateDistance" type="number" min="0" max="256" dense outlined hide-details :label="$t('dedup.coverDistance')" :disabled="!library.enabled" @input="settingsDirty = true"/>
-            <v-text-field v-model.number="library.coverTopK" type="number" min="1" max="1000" dense outlined hide-details :label="$t('dedup.topK')" :disabled="!library.enabled" @input="settingsDirty = true"/>
-          </div>
-          <div class="auto-resolution-setting">
-            <v-icon color="warning" aria-hidden="true">mdi-alert-outline</v-icon>
-            <div class="auto-resolution-copy">
-              <strong>{{ $t('dedup.autoResolveSuggestions') }}</strong>
-              <p>{{ $t('dedup.autoResolveSuggestionsHelp') }}</p>
-            </div>
-            <v-switch
-              v-model="library.autoResolveSuggestions"
-              color="error"
-              dense
-              hide-details
-              :aria-label="$t('dedup.autoResolveSuggestions')"
-              :disabled="!library.enabled"
-              @change="settingsDirty = true"
-            />
-          </div>
-        </div>
-        <div class="settings-actions">
-          <v-btn text :disabled="!settingsDirty || savingSettings" @click="loadSettings">{{ $t('common.cancel') }}</v-btn>
-          <v-btn color="primary" :loading="savingSettings" :disabled="!settingsDirty" @click="saveSettings">{{ $t('common.save_changes') }}</v-btn>
-        </div>
-
-        <section class="run-information">
-          <h2>{{ $t('dedup.runInformation') }}</h2>
-          <v-simple-table dense>
-            <thead><tr><th>{{ $t('dedup.library') }}</th><th>{{ $t('dedup.lastBatch') }}</th><th>{{ $t('dedup.booksProcessed') }}</th><th>{{ $t('dedup.nextBatch') }}</th></tr></thead>
-            <tbody>
-              <tr v-for="library in status.libraries" :key="library.libraryId">
-                <td>{{ library.libraryName }}</td>
-                <td>{{ formatOptionalDate(library.lastBatchDate) }}</td>
-                <td>{{ library.lastBatchBookCount }}</td>
-                <td>{{ formatOptionalDate(library.nextBatchDate) }}</td>
-              </tr>
-              <tr v-if="status.libraries.length === 0"><td colspan="4">{{ $t('dedup.noEnabledLibraries') }}</td></tr>
-            </tbody>
-          </v-simple-table>
-        </section>
-      </v-tab-item>
-      <v-tab-item>
-        <div class="my-4 d-flex align-center flex-wrap">
-          <v-btn-toggle mandatory dense v-model="relationFilter" @change="resetRelations">
-            <v-btn value="AUTO">自动匹配</v-btn>
-            <v-btn value="ALL">全部关系</v-btn>
-          </v-btn-toggle>
-          <v-spacer/>
-          <span>{{ relationTotal }} 对</span>
-        </div>
-        <p class="text-body-2 text--secondary">按每本书的有效正文分别计算。标为同作会共享阅读记忆，部分重叠和不同作品独立保留。这里的操作不会删除文件。</p>
-        <v-alert dense text type="error" v-if="relationError">作品关系加载失败，请重新打开或刷新页面。</v-alert>
-        <content-relations :items="relations" @changed="loadRelations"/>
-        <v-pagination v-if="relationTotal > 40" v-model="relationPage" :length="Math.ceil(relationTotal / 40)" :total-visible="6" @input="loadRelations"/>
-      </v-tab-item>
-    </v-tabs-items>
-
-    <DedupClusterDialog v-model="dialogOpen" :cluster-id="selectedClusterId" @resolved="removeResolvedCluster" @updated="refreshAfterAction" @notify="notify($event.text, $event.color)"/>
-    <v-dialog v-model="confirmAutoResolution" max-width="620" persistent>
+      </article>
+    </template>
+    <v-pagination v-if="total > size" v-model="page" class="my-4" :length="Math.ceil(total / size)" :total-visible="6" @input="load"/>
+    <v-dialog v-model="editing" max-width="460">
       <v-card>
-        <v-card-title>{{ $t('dedup.autoResolveConfirmTitle') }}</v-card-title>
-        <v-card-text class="auto-resolution-confirmation">
-          <p>{{ $t('dedup.autoResolveConfirmBody') }}</p>
-          <strong>{{ $t('dedup.autoResolveConfirmLibraries') }}</strong>
-          <ul>
-            <li v-for="libraryName in pendingAutoResolutionLibraries" :key="libraryName">{{ libraryName }}</li>
-          </ul>
-          <v-alert type="warning" text dense class="mb-0">
-            {{ $t('dedup.autoResolveConfirmSafety') }}
-          </v-alert>
-          <p class="queued-warning">{{ $t('dedup.autoResolveConfirmQueued') }}</p>
+        <v-card-title>自动处理设置</v-card-title>
+        <v-card-text>
+          <v-select v-if="!settings.libraryId" v-model="draft.libraryId" label="书库" :items="$store.getters.getLibraries" item-text="name" item-value="id"/>
+          <v-switch v-model="draft.enabled" label="自动评估并记录重复内容" hide-details/>
+          <v-switch v-model="draft.physical" :disabled="!draft.enabled" label="立即清理完全重复的文件"/>
+          <p>推荐与采集始终按正文过滤。关闭自动处理会停止后台记录和文件清理。</p>
+          <v-alert v-if="draft.physical && draft.enabled" type="warning" dense text>保存后将立即执行。至少 5 页有效正文由同一在库版本 100% 覆盖时，允许画面匹配。物理删除不可撤销。</v-alert>
         </v-card-text>
-        <v-card-actions>
-          <v-spacer/>
-          <v-btn text :disabled="savingSettings" @click="cancelAutoResolutionConfirmation">{{ $t('common.cancel') }}</v-btn>
-          <v-btn color="error" :loading="savingSettings" @click="confirmAndSaveSettings">{{ $t('dedup.autoResolveConfirmAction') }}</v-btn>
+        <v-card-actions><v-spacer/><v-btn text @click="editing = false">取消</v-btn>
+          <v-btn text :color="draft.enabled && draft.physical ? 'error' : 'primary'" :disabled="!draft.libraryId" :loading="busy" @click="save">
+            {{ draft.enabled && draft.physical ? '保存并启用清理' : '保存' }}
+          </v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
-    <v-snackbar v-model="snackbar.show" :color="snackbar.color" :timeout="4500">
-      {{ snackbar.text }}
-      <template v-slot:action="{attrs}"><v-btn text v-bind="attrs" @click="snackbar.show = false">{{ $t('common.close') }}</v-btn></template>
-    </v-snackbar>
+    <v-dialog :value="!!previewData" max-width="480" @input="previewData = null">
+      <v-card v-if="previewData">
+        <v-card-title>全库预演</v-card-title>
+        <v-card-text>
+          <p>将过滤 {{ previewData.filtered }} 本，其中 {{ previewData.candidates }} 本符合清理条件，预计释放 {{ formatSize(previewData.bytes) }}。</p>
+          <p>预演不会改动书库。{{ settings.physical ? '正式执行会复核并立即删除符合条件的文件。' : '当前已关闭物理清理。' }}</p>
+        </v-card-text>
+        <v-card-actions><v-spacer/><v-btn text @click="previewData = null">关闭</v-btn>
+          <v-btn v-if="settings.enabled" text :color="settings.physical ? 'error' : 'primary'" :loading="busy" @click="run">{{ settings.physical ? '复核并立即清理' : '更新记录' }}</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
+    <v-dialog :value="!!forceId || !!retry" max-width="440" @input="cancel">
+      <v-card>
+        <v-card-title>{{ retry ? '重新评估异常记录？' : '强制重新收录 #' + forceId + '？' }}</v-card-title>
+        <v-card-text>{{ retry ? '重新检查当前文件和保护状态，复核通过会立即删除重复文件。' : '重新下载并保护新文件。已删除的原文件无法撤销删除。' }}</v-card-text>
+        <v-card-actions><v-spacer/><v-btn text @click="cancel">取消</v-btn>
+          <v-btn text :color="retry ? 'error' : 'primary'" :loading="busy" @click="confirm">{{ retry ? '复核并清理' : '确认收录' }}</v-btn>
+        </v-card-actions>
+      </v-card>
+    </v-dialog>
   </v-container>
 </template>
 
 <script lang="ts">
 import Vue from 'vue'
-import {Relation, worksApi} from '@/services/content'
-import ContentRelations from '@/components/ContentRelations.vue'
-import PageSizeSelect from '@/components/PageSizeSelect.vue'
-import DedupClusterDialog from '@/components/dedup/DedupClusterDialog.vue'
-import DedupClusterList from '@/components/dedup/DedupClusterList.vue'
-import {dedupActorLabelKey, newlyEffectiveAutoResolutionLibraries, resolutionCounts, withoutDedupCluster} from '@/functions/dedup'
-import {DedupClusterSummaryDto, DedupResolutionDto, DedupSettingsDto, DedupStatusDto} from '@/types/komga-dedup'
+import {formatSize} from '@/services/content'
+import {intakeApi} from '@/services/nhentai'
+import {DedupResolutionDto} from '@/types/komga-dedup'
+import DedupResolutionResult from '@/components/dedup/DedupResolutionResult.vue'
 
-const EMPTY_STATUS: DedupStatusDto = {
-  pendingScanBooks: 0,
-  automaticVerificationPairs: 0,
-  unresolvedClusters: 0,
-  processedResolutions: 0,
-  enabledLibraries: 0,
-  libraries: [],
+const api = '/api/v1/dedup/automation'
+interface Entry {
+  id: string, title: string, targetTitle: string, reason: string, state: string, updatedAt: string, error?: string,
+  matched: number, pages: number, targetPages: number, exact: number, galleryId?: number, bytes: number,
 }
+interface Preview { filtered: number, candidates: number, bytes: number }
+const empty = () => ({libraryId: '', enabled: false, physical: false})
+const filters = [
+  {id: 'ALL', label: '全部记录'}, {id: 'FILTERED', label: '推荐已过滤'}, {id: 'SKIPPED', label: '采集已跳过'},
+  {id: 'DELETED', label: '已自动删除'}, {id: 'KEPT', label: '人工保留'}, {id: 'ERROR', label: '执行异常'}, {id: 'LEGACY', label: '历史审核'},
+]
 
 export default Vue.extend({
   name: 'DedupManagement',
-  components: {ContentRelations, PageSizeSelect, DedupClusterDialog, DedupClusterList},
+  components: {DedupResolutionResult},
   data: () => ({
-    topTab: 0,
-    relations: [] as Relation[],
-    relationFilter: 'AUTO',
-    relationTotal: 0,
-    relationError: false,
-    relationPage: 1,
-    reviewState: 'pending' as 'pending' | 'processed',
-    status: {...EMPTY_STATUS} as DedupStatusDto,
-    settings: {libraries: []} as DedupSettingsDto,
-    settingsBaseline: {libraries: []} as DedupSettingsDto,
-    clusters: [] as DedupClusterSummaryDto[],
-    resolutions: [] as DedupResolutionDto[],
-    totalClusters: 0,
-    totalResolutions: 0,
-    page: 1,
-    libraryId: undefined as string | undefined,
-    loadingClusters: true,
-    loadingHistory: false,
-    scanning: false,
-    savingSettings: false,
-    settingsDirty: false,
-    confirmAutoResolution: false,
-    pendingAutoResolutionLibraries: [] as string[],
-    dialogOpen: false,
-    selectedClusterId: '',
-    snackbar: {show: false, text: '', color: 'success'},
-    requestGeneration: 0,
-    abortController: null as AbortController | null,
+    settings: empty(), draft: empty(), editing: false, tab: 0, page: 1, size: 40, total: 0, timer: 0, token: 0,
+    error: '', notice: '', loading: false, busy: false, filters, rows: [] as Entry[], history: [] as DedupResolutionDto[],
+    previewData: null as Preview | null, retry: null as Entry | null, forceId: 0,
+    stats: {filtered: 0, skipped: 0, deleted: 0, bytes: 0, pending: 0, errors: 0},
+    states: {FILTERED: '推荐已过滤', QUEUED: '待复核', DELETING: '清理中', DELETED: '已自动删除', SKIPPED: '采集已跳过',
+      KEPT: '人工保留', RELEASED: '已失效', ABSENT: '待同步', ERROR: '执行异常', UNCERTAIN: '删除结果待核对'} as Record<string, string>,
+    reasons: {IDENTICAL: '文件相同', HISTORY_CONTAINS: '包含已读或不感兴趣的短篇', READ: '与已读内容重合', DISLIKE: '不感兴趣',
+      WORK: '同一作品', OVERLAP: '与保留版本重合', METADATA: '下载前识别'} as Record<string, string>,
   }),
   computed: {
-    pageSize: {
-      get(): number { const value = this.$store.state.persistedState.dedupClusterPageSize; return [20, 50, 100].includes(value) ? value : 20 },
-      set(value: number) { this.$store.commit('setDedupClusterPageSize', value); this.page = 1; this.loadReview() },
-    },
-    reviewTotal(): number { return this.reviewState === 'pending' ? this.totalClusters : this.totalResolutions },
-    reviewCountLabel(): string {
-      return this.reviewState === 'pending'
-        ? this.$tc('dedup.clusterCount', this.reviewTotal, {count: this.reviewTotal})
-        : this.$tc('dedup.resolutionCount', this.reviewTotal, {count: this.reviewTotal})
-    },
-    pageCount(): number { return Math.max(1, Math.ceil(this.reviewTotal / this.pageSize)) },
-    paginationVisible(): number { return this.$vuetify.breakpoint.smAndDown ? 5 : this.$vuetify.breakpoint.mdOnly ? 8 : 12 },
-    libraryItems(): Array<{text: string; value: string}> { return this.settings.libraries.map(value => ({text: value.libraryName, value: value.libraryId})) },
-    intervalItems(): Array<{text: string; value: string}> {
-      return ['HOURLY', 'EVERY_6H', 'EVERY_12H', 'DAILY', 'WEEKLY'].map(value => ({text: this.$t(`dedup.interval.${value}`).toString(), value}))
+    filter(): string { return filters[this.tab]?.id || 'ALL' },
+    legacy(): boolean { return this.filter === 'LEGACY' },
+    metrics(): {label: string, value: number | string, alert?: boolean}[] {
+      const s = this.stats
+      return [{label: '累计过滤', value: s.filtered}, {label: '跳过入库', value: s.skipped}, {label: '已自动删除', value: s.deleted},
+        {label: '释放空间', value: formatSize(s.bytes)}, {label: '执行异常', value: s.errors, alert: s.errors > 0}]
     },
   },
-  watch: {
-    reviewState() { this.page = 1; this.loadReview() },
-    libraryId() { this.page = 1; this.loadReview() },
-    page() { this.loadReview() },
-    topTab(value: number) {
-      if (value === 1) Promise.all([this.loadSettings(), this.loadStatus()])
-      if (value === 2) this.loadRelations()
-    },
-  },
-  async mounted() { await Promise.all([this.loadSettings(), this.loadStatus(), this.loadReview()]) },
-  beforeDestroy() { this.cancelRequest() },
+  watch: {tab() { this.page = 1; this.load() }},
+  mounted() { this.refresh() },
+  beforeDestroy() { this.token++; window.clearTimeout(this.timer) },
   methods: {
-    resetRelations() { this.relationPage = 1; this.loadRelations() },
-    async loadRelations() {
-      this.relationError = false
-      try {
-        const {data} = await this.$http.get(worksApi + '/relations', {params: {filter: this.relationFilter, page: this.relationPage - 1}})
-        this.relations = data.items
-        this.relationTotal = data.total
-        if (!data.items.length && this.relationPage > 1) this.resetRelations()
-      } catch { this.relations = []; this.relationTotal = 0; this.relationError = true }
+    formatSize,
+    percent(n: number, total: number) { return total ? Math.floor(n * 1000 / total) / 10 : 0 },
+    color(item: Entry) { return item.error ? 'error' : item.state === 'KEPT' ? 'success' : item.state === 'DELETED' ? 'warning' : 'primary' },
+    date(s: string) { return s ? new Date(s.includes('T') ? s : s.replace(' ', 'T') + 'Z').toLocaleString() : '' },
+    sides(item: Entry) {
+      return [{label: '候选版本', title: item.title, pages: item.pages}, {label: '对照版本', title: item.targetTitle, pages: item.targetPages}]
     },
-    resolutionCounts,
-    loadReview() { return this.reviewState === 'pending' ? this.loadClusters() : this.loadHistory() },
-    async loadSettings() {
+    cancel() { this.forceId = 0; this.retry = null },
+    refresh() {
+      this.$http.get(api + '/settings').then(({data}) => { this.settings = data }).catch(() => { this.error = '无法加载自动处理设置' })
+      this.load()
+    },
+    async load() {
+      const token = ++this.token
+      window.clearTimeout(this.timer)
+      this.loading = true
       try {
-        this.settings = await this.$komgaDedup.getSettings()
-        this.settingsBaseline = {libraries: this.settings.libraries.map(value => ({...value}))}
-        this.settingsDirty = false
+        const {page, size, filter} = this
+        if (this.legacy) {
+          const result = await this.$komgaDedup.getResolutions(page - 1, size)
+          if (token !== this.token) return
+          this.history = result.content
+          this.total = result.totalElements
+        } else {
+          const {data} = await this.$http.get(api + '/records', {params: {filter, page: page - 1, size}})
+          if (token !== this.token) return
+          this.rows = data.items
+          this.total = data.total
+          this.stats = data.stats
+          if (!this.rows.length && page > 1) { this.page = 1; this.load(); return }
+          if (this.stats.pending) this.timer = window.setTimeout(this.refresh, 4000)
+        }
+      } catch { this.error = '无法获取处理记录' } finally { if (token === this.token) this.loading = false }
+    },
+    async perform(action: () => Promise<void>) {
+      if (this.busy) return
+      this.error = ''; this.notice = ''; this.busy = true
+      try { await action() } catch (e: any) { this.error = e?.response?.data?.message || '操作失败，请刷新后重试' }
+      finally { this.busy = false }
+    },
+    edit() { this.draft = {...this.settings}; this.editing = true },
+    save() { return this.perform(async () => {
+      await this.$http.put(api + '/settings', {...this.draft, physical: this.draft.enabled && this.draft.physical})
+      this.editing = false; this.refresh()
+    }) },
+    preview() { return this.perform(async () => {
+      this.previewData = (await this.$http.post(api + '/runs', {libraryId: this.settings.libraryId, dryRun: true})).data
+    }) },
+    run() { return this.perform(async () => {
+      await this.$http.post(api + '/runs', {libraryId: this.settings.libraryId, dryRun: false})
+      this.previewData = null; this.refresh()
+    }) },
+    keep(item: Entry) { return this.perform(async () => {
+      await this.$http.post(api + '/records/' + item.id + '/keep')
+      this.notice = item.state === 'SKIPPED' ? '已撤销跳过，可以重新收录' : '已保护此版本'
+      this.refresh()
+    }) },
+    confirm() { return this.perform(async () => {
+      if (this.retry) await this.$http.post(api + '/records/' + this.retry.id + '/retry')
+      else {
+        await this.$http.post(intakeApi + '/batches', {query: String(this.forceId), ids: [this.forceId], force: true})
+        this.notice = '已提交强制收录任务'
       }
-      catch (error) { this.notifyError(error) }
-    },
-    async loadStatus() {
-      try { this.status = await this.$komgaDedup.getStatus() }
-      catch (error) { this.notifyError(error) }
-    },
-    async loadClusters() {
-      const generation = ++this.requestGeneration
-      this.cancelRequest(false)
-      const controller = new AbortController(); this.abortController = controller; this.loadingClusters = true
-      try {
-        const response = await this.$komgaDedup.getClusters({page: this.page - 1, size: this.pageSize, library_id: this.libraryId}, controller.signal)
-        if (generation !== this.requestGeneration) return
-        this.clusters = response.content; this.totalClusters = response.totalElements
-        if (this.page > Math.max(1, response.totalPages)) this.page = Math.max(1, response.totalPages)
-      } catch (error) { if (error?.code !== 'ERR_CANCELED') this.notifyError(error) }
-      finally { if (generation === this.requestGeneration) this.loadingClusters = false }
-    },
-    async loadHistory() {
-      const generation = ++this.requestGeneration
-      this.cancelRequest(false); this.loadingHistory = true
-      try {
-        const response = await this.$komgaDedup.getResolutions(this.page - 1, this.pageSize)
-        if (generation !== this.requestGeneration) return
-        this.resolutions = response.content; this.totalResolutions = response.totalElements
-        if (this.page > Math.max(1, response.totalPages)) this.page = Math.max(1, response.totalPages)
-      } catch (error) { this.notifyError(error) }
-      finally { if (generation === this.requestGeneration) this.loadingHistory = false }
-    },
-    cancelRequest(invalidate = true) { this.abortController?.abort(); this.abortController = null; if (invalidate) this.requestGeneration++ },
-    async requestScan() {
-      this.scanning = true
-      try {
-        const result = await this.$komgaDedup.requestScan()
-        this.notify(this.$t('dedup.scanQueued', {count: result.requestedLibraries}).toString(), 'success')
-        await this.loadStatus()
-      } catch (error) { this.notifyError(error) }
-      finally { this.scanning = false }
-    },
-    async saveSettings() {
-      const newlyEnabled = newlyEffectiveAutoResolutionLibraries(this.settings.libraries, this.settingsBaseline.libraries)
-      if (newlyEnabled.length > 0) {
-        this.pendingAutoResolutionLibraries = newlyEnabled.map(value => value.libraryName)
-        this.confirmAutoResolution = true
-        return
-      }
-      await this.persistSettings()
-    },
-    cancelAutoResolutionConfirmation() {
-      this.confirmAutoResolution = false
-      this.pendingAutoResolutionLibraries = []
-    },
-    async confirmAndSaveSettings() {
-      this.confirmAutoResolution = false
-      await this.persistSettings()
-    },
-    async persistSettings() {
-      this.savingSettings = true
-      try {
-        this.settings = await this.$komgaDedup.updateSettings(this.settings)
-        this.settingsBaseline = {libraries: this.settings.libraries.map(value => ({...value}))}
-        this.settingsDirty = false
-        this.pendingAutoResolutionLibraries = []
-        this.notify(this.$t('dedup.settingsSaved').toString(), 'success')
-        await this.loadStatus()
-      } catch (error) { this.notifyError(error) }
-      finally { this.savingSettings = false }
-    },
-    openCluster(clusterId: string) { this.selectedClusterId = clusterId; this.dialogOpen = true },
-    removeResolvedCluster(clusterId: string) {
-      const remaining = withoutDedupCluster(this.clusters, clusterId)
-      if (remaining.length === this.clusters.length) return
-      this.clusters = remaining
-      this.totalClusters = Math.max(0, this.totalClusters - 1)
-      this.status = {...this.status, unresolvedClusters: Math.max(0, this.status.unresolvedClusters - 1)}
-    },
-    async refreshAfterAction() { await Promise.all([this.loadReview(), this.loadStatus()]) },
-    formatDate(value: string): string { return new Date(value).toLocaleString() },
-    formatOptionalDate(value?: string | null): string { return value ? this.formatDate(value) : this.$t('dedup.never').toString() },
-    actorLabel(actorId: string): string { const key = dedupActorLabelKey(actorId); return key ? this.$t(key).toString() : actorId },
-    notify(text: string, color = 'success') { this.snackbar = {show: true, text, color} },
-    notifyError(error: any) { this.notify(error?.response?.data?.message || error?.message || this.$t('dedup.unknownError').toString(), 'error') },
+      this.cancel(); this.refresh()
+    }) },
   },
 })
 </script>
 
 <style scoped>
-.dedup-page { max-width: 1480px; }
-.page-header { margin-bottom: 18px; }
-.page-header h1 { margin: 0; font-size: 1.5rem; line-height: 1.25; text-wrap: balance; }
-.page-header p { max-width: 70ch; margin: 6px 0 0; color: var(--v-contrast-light-2-base); text-wrap: pretty; }
-.top-tabs { border-bottom: 1px solid var(--v-contrast-1-base); }
-.tab-content { padding-top: 20px; background: transparent !important; }
-.review-toolbar { display: flex; min-height: 48px; align-items: center; gap: 12px; margin-bottom: 14px; }
-.review-toolbar > .v-input { max-width: 260px; }
-.result-count { color: var(--v-contrast-light-2-base); font-size: .875rem; white-space: nowrap; }
-.pagination-row { min-height: 58px; display: flex; align-items: center; justify-content: center; }
-.history-list { overflow: hidden; border-radius: 10px; }
-.history-header { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-right: 12px; }
-.history-header > div:first-child { display: flex; flex-direction: column; gap: 3px; }
-.history-header span { color: var(--v-contrast-light-2-base); font-size: .8125rem; }
-.history-tags { display: flex; align-items: center; gap: 12px; }
-.history-path { max-width: 42ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.history-empty { display: flex; min-height: 260px; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
-.history-empty h2 { margin: 14px 0 6px; font-size: 1.125rem; }
-.history-empty p { max-width: 58ch; margin: 0; color: var(--v-contrast-light-2-base); }
-.runtime-summary { display: flex; flex-wrap: wrap; gap: 2px; overflow: hidden; margin-bottom: 26px; border-radius: 8px; background: var(--v-contrast-1-base); }
-.runtime-summary div { min-width: 150px; flex: 1; display: flex; align-items: baseline; gap: 8px; padding: 13px 16px; background: var(--v-base-base); }
-.runtime-summary strong { font-size: 1.125rem; }
-.runtime-summary span { color: var(--v-contrast-light-2-base); font-size: .8125rem; }
-.settings-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; margin-bottom: 14px; }
-.settings-heading h2, .run-information h2 { margin: 0; font-size: 1.125rem; }
-.settings-heading p { max-width: 68ch; margin: 4px 0 0; color: var(--v-contrast-light-2-base); }
-.library-settings { padding: 16px 0; border-bottom: 1px solid var(--v-contrast-1-base); }
-.library-settings-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
-.settings-grid { display: grid; grid-template-columns: repeat(4, minmax(150px, 1fr)); gap: 12px; }
-.auto-resolution-setting { display: flex; align-items: center; gap: 12px; margin-top: 14px; padding: 12px 14px; border: 1px solid var(--v-contrast-1-base); border-radius: 8px; }
-.auto-resolution-copy { min-width: 0; flex: 1; }
-.auto-resolution-copy strong { font-size: .875rem; }
-.auto-resolution-copy p { max-width: 72ch; margin: 3px 0 0; color: var(--v-contrast-light-2-base); font-size: .8125rem; text-wrap: pretty; }
-.auto-resolution-confirmation > p:first-child { margin-top: 0; }
-.auto-resolution-confirmation ul { margin: 8px 0 16px; }
-.auto-resolution-confirmation .queued-warning { margin: 14px 0 0; font-size: .8125rem; }
-.settings-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 16px 0 30px; }
-.run-information { margin-top: 8px; }
-.run-information h2 { margin-bottom: 12px; }
-@media (max-width: 900px) { .settings-grid { grid-template-columns: repeat(2, minmax(150px, 1fr)); } }
-@media (max-width: 650px) {
-  .dedup-page { padding: 14px 10px !important; }
-  .review-toolbar { align-items: stretch; flex-wrap: wrap; }
-  .review-toolbar .v-spacer { display: none; }
-  .review-toolbar > .v-input { max-width: none; flex-basis: 100%; }
-  .state-toggle { width: 100%; }
-  .state-toggle .v-btn { flex: 1; }
-  .settings-heading { flex-direction: column; }
-  .settings-grid { grid-template-columns: 1fr; }
-  .auto-resolution-setting { align-items: flex-start; flex-wrap: wrap; }
-  .auto-resolution-setting .v-input { margin-left: 36px; }
-  .history-header { align-items: flex-start; flex-direction: column; }
-  .history-tags { flex-wrap: wrap; }
+.dedup { max-width: 1180px; }
+.line { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.summary { display:grid; grid-template-columns:repeat(5, 1fr); gap:12px; }
+.summary > div { background:rgba(127,127,127,.08); border-radius:8px; padding:12px 16px; }
+.record { padding:18px 0; border-top:1px solid rgba(127,127,127,.24); }
+.comparison { display:grid; grid-template-columns:1fr 1fr; gap:24px; }
+.book { min-width:0; }
+.book-title { overflow-wrap:anywhere; }
+.comparison .v-progress-linear { flex:1; min-width:36px; }
+.empty { padding:84px 12px; }
+@media(max-width:640px) {
+  .summary { grid-template-columns:repeat(3, 1fr); gap:6px; }
+  .summary > div { padding:8px; }
+  .comparison { grid-template-columns:1fr; gap:10px; }
+  header.line { gap:3px; }
+  header .text-h5 { font-size:1.15rem !important; }
 }
 </style>

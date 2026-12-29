@@ -25,6 +25,7 @@ data class Fingerprint(
   val source: Long?,
   val hash: String,
   val pages: List<DedupPageFeature>,
+  val width: Int = 0,
 )
 
 @Service
@@ -52,8 +53,10 @@ class ContentFingerprint(
     number: Int,
     page: BookPage,
     bytes: ByteArray,
+    edge: (Int) -> Unit = {},
   ): DedupPageFeature {
     val result = perceptual.hash(bytes)
+    edge(result.shortEdge)
     return DedupPageFeature(id, hash, 1, number, analyzer.hashPage(page, bytes), result.hash, result.quality)
   }
 
@@ -131,6 +134,7 @@ class ContentFingerprint(
           BookPage(it.name, if (it.name.substringAfterLast('.').lowercase() in listOf("jpg", "jpeg")) "image/jpeg" else "image/other")
         }
       check(files.size in 1..10000 && (gallery == null || files.size == gallery.pages)) { "归档页数不符" }
+      var width = 0L
       val pages =
         if (cached.size == files.size && cached.map { it.pageNumber } == (1..files.size).toList())
           cached
@@ -141,9 +145,9 @@ class ContentFingerprint(
             check(entry.size in 1..134217728)
             val bytes = zip.getInputStream(entry).use { it.readNBytes(entry.size.toInt() + 1) }
             check(bytes.size.toLong() == entry.size)
-            hashPage(book?.id.orEmpty(), hash, index + 1, page, bytes)
+            hashPage(book?.id.orEmpty(), hash, index + 1, page, bytes) { width += it }
           }
-      Fingerprint(title, authors.map { it.lowercase().trim() }.filter { it.isNotBlank() && it != "unknown" }.distinct(), galleryId, hash, pages)
+      Fingerprint(title, authors.map { it.lowercase().trim() }.filter { it.isNotBlank() && it != "unknown" }.distinct(), galleryId, hash, pages, ((width + pages.size / 2) / pages.size).toInt())
     }
 
   private val extensions = setOf("jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "jxl")

@@ -249,7 +249,7 @@ class ContentJobs(
     if (job == null) return
     val id = job.str("ID")
     if (job.str("KIND") == "CLEANUP") {
-      cleanup(id, job.str("USER_ID"))
+      synchronized(archive) { cleanup(id, job.str("USER_ID")) }
     } else {
       val items = db.fetch("SELECT BOOK_ID FROM CONTENT_JOB_ITEM WHERE JOB_ID=? AND STATE='PENDING' ORDER BY rowid LIMIT 50", id)
       for (item in items) {
@@ -272,6 +272,7 @@ class ContentJobs(
 @Profile("!test")
 class ContentWorker(
   private val jobs: ContentJobs,
+  private val automation: ContentAutomation,
 ) {
   private val executor =
     Executors.newSingleThreadScheduledExecutor {
@@ -286,6 +287,7 @@ class ContentWorker(
     executor.scheduleWithFixedDelay({
       try {
         jobs.tick()
+        automation.tick()
       } catch (e: Exception) {
         logger.warn { "Content queue unavailable: " + e.javaClass.simpleName }
       }

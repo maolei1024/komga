@@ -176,8 +176,11 @@ class NhentaiWorker(
     fp: Fingerprint? = null,
     publish: () -> Unit,
   ) {
-    val book = lifecycle.registerPublishedBook(library, file, work.pages, checkNotNull(work.checksum), publish)
-    if (fp != null) content.index(book, fp, work.checksum)
-    queue.finish(work, book.id)
+    synchronized(content) {
+      val book = lifecycle.registerPublishedBook(library, file, work.pages, checkNotNull(work.checksum), publish)
+      if (fp != null) content.index(book, fp, work.checksum)
+      content.keepOnIntake(book.id, checkNotNull(work.id), work.force)
+      queue.finish(work, book.id)
+    }
   }
 }

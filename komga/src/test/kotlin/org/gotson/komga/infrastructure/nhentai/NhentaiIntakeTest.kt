@@ -33,7 +33,9 @@ import org.gotson.komga.domain.service.SeriesMetadataLifecycle
 import org.gotson.komga.infrastructure.configuration.KomgaProperties
 import org.gotson.komga.infrastructure.content.CleanupChoice
 import org.gotson.komga.infrastructure.content.ContentArchive
+import org.gotson.komga.infrastructure.content.ContentAutomation
 import org.gotson.komga.infrastructure.content.ContentJobs
+import org.gotson.komga.infrastructure.content.ContentJournal
 import org.gotson.komga.infrastructure.content.ContentMemory
 import org.gotson.komga.infrastructure.content.Fingerprint
 import org.gotson.komga.infrastructure.dedup.CoverPerceptualHasher
@@ -99,6 +101,8 @@ class NhentaiIntakeTest(
   @Autowired private val hasher: Hasher,
   @Autowired private val archive: NhentaiArchive,
   @Autowired private val jobs: ContentJobs,
+  @Autowired private val automation: ContentAutomation,
+  @Autowired private val journal: ContentJournal,
   @Autowired private val memory: ContentMemory,
   @Autowired private val content: ContentArchive,
 ) {
@@ -110,6 +114,7 @@ class NhentaiIntakeTest(
 
   @AfterEach
   fun reset() {
+    db.execute("DELETE FROM CONTENT_AUTOMATION")
     db.execute("DELETE FROM NHENTAI_ITEM")
     db.execute("DELETE FROM NHENTAI_BATCH")
     db.execute("DELETE FROM NHENTAI_HISTORY")
@@ -450,7 +455,8 @@ class NhentaiIntakeTest(
     assertThat(memory.excludedSeries(owner.id)).doesNotContain(other.seriesId)
     bookLifecycle.deleteMany(listOf(old, other))
     val g = Gallery(803, "translated", "translated", 100, 0, emptyList(), 0, "", 0)
-    assertThat(content.suppress(g, fingerprint(2, 101, 803))).isFalse()
+    assertThat(content.suppress(g, fingerprint(38, 137, 803))).isFalse()
+    assertThat(content.suppress(g, fingerprint(2, 101, 803))).isTrue()
     assertThat(content.suppress(g, fingerprint(1, 100, 803))).isTrue()
     assertThat(queue.known(803)).isTrue()
     assertThat(db.fetchOne("SELECT 1 FROM NHENTAI_HISTORY WHERE GALLERY_ID=803")).isNull()
@@ -738,6 +744,124 @@ class NhentaiIntakeTest(
   }
 
   private fun next() = queue.next(Long.MAX_VALUE, true, true)!!
+
+  private fun indexed(
+    library: Library,
+    name: String,
+    seed: Int,
+    count: Int,
+  ): Book {
+    val file = Files.createDirectories(root.resolve(name)).resolve(name + ".cbz")
+    ZipOutputStream(Files.newOutputStream(file)).use { zip ->
+      for (i in 1..count) {
+        val image = BufferedImage(34, 32, BufferedImage.TYPE_INT_RGB)
+        val random = kotlin.random.Random(seed + i)
+        for (x in 0 until 34) for (y in 0 until 32) image.setRGB(x, y, random.nextInt())
+        zip.putNextEntry(ZipEntry("page$i.png"))
+        ImageIO.write(image, "png", zip)
+        zip.closeEntry()
+      }
+    }
+    val book = lifecycle.registerPublishedBook(library, file, count, hasher.computeHash(file)) {}
+    bookLifecycle.analyzeAndPersist(book)
+    content.index(book)
+    return book
+  }
+
+  @Test
+  fun `automatic preview is read only and verified cleanup retains history without duplicate decisions`() {
+    val library = Library("auto", root.toUri().toURL())
+    val owner = KomgaUser("auto@example.org", "", roles = setOf(UserRoles.ADMIN))
+    libraries.insert(library)
+    users.insert(owner)
+    val smaller = indexed(library, "short", 34871, 5)
+    val larger = indexed(library, "long", 34871, 8)
+    val first = content.edition(smaller.id)!!
+    val api = "/api/v1/dedup/automation"
+    mvc.get("$api/records") { with(user("unprivileged")) }.andExpect { status { isForbidden() } }
+    val admin = KomgaPrincipal(owner)
+    mvc
+      .post("$api/runs") {
+        with(user(admin))
+        contentType = org.springframework.http.MediaType.APPLICATION_JSON
+        content = mapper.writeValueAsString(mapOf("libraryId" to library.id))
+      }.andExpect {
+        status { isOk() }
+        jsonPath("$.candidates") { value(1) }
+        jsonPath("$.items[0].bookId") { value(smaller.id) }
+        jsonPath("$.items[0].targetBook") { value(larger.id) }
+      }
+    assertThat(automation.configured()).isFalse()
+    assertThat(Files.exists(smaller.path)).isTrue()
+    val run = automation.run(owner.id, library.id, true)
+    assertThat(automation.status(run)!!["pending"].toString()).isEqualTo("1")
+    automation.tick()
+    assertThat(automation.status(run)!!["deleted"].toString()).isEqualTo("1")
+    assertThat(Files.exists(smaller.path)).isFalse()
+    assertThat(Files.exists(larger.path)).isTrue()
+    assertThat(content.pages(first)).hasSize(5)
+    assertThat(books.findByIdOrNull(smaller.id)!!.deletedDate).isNotNull()
+    assertThat(automation.preview(owner.id, library.id)["candidates"]).isEqualTo(0)
+    automation.run(owner.id, library.id)
+    assertThat(db.fetchOne("SELECT count(*) FROM CONTENT_ACTION WHERE BOOK_ID=?", smaller.id)!!.get(0, Int::class.java)).isEqualTo(1)
+    mvc.get("$api/records?filter=DELETED") { with(user(admin)) }.andExpect {
+      status { isOk() }
+      jsonPath("$.items[0].matched") { value(5) }
+    }
+  }
+
+  @Test
+  fun `changed keeper files pins and interrupted deletions stop automatic unlink`() {
+    val library = Library("guard", root.toUri().toURL())
+    val owner = KomgaUser("guard@example.org", "", roles = setOf(UserRoles.ADMIN))
+    libraries.insert(library)
+    users.insert(owner)
+    val pairs =
+      (1..4).map { index ->
+        indexed(library, "small$index", 50000 + index * 100, 5) to indexed(library, "large$index", 50000 + index * 100, 7)
+      }
+    val run = automation.run(owner.id, library.id, true)
+
+    fun action(index: Int) = db.fetchOne("SELECT ID FROM CONTENT_ACTION WHERE RUN_ID=? AND BOOK_ID=?", run, pairs[index].first.id)!!.get(0, String::class.java)!!
+    val keeper = pairs[0].second.path
+    Files.write(keeper, Files.readAllBytes(keeper).apply { this[42] = (this[42] + 1).toByte() })
+    journal.keep(action(1))
+    journal.state(action(2), "QUEUED", "DELETING")
+    bookLifecycle.markReadProgressCompleted(pairs[3].first.id, owner)
+    automation.tick()
+    assertThat(journal.detail(action(0))!!["state"]).isEqualTo("ERROR")
+    assertThat(journal.detail(action(1))!!["state"]).isEqualTo("KEPT")
+    assertThat(journal.detail(action(2))!!["state"]).isEqualTo("UNCERTAIN")
+    assertThat(journal.detail(action(3))!!["state"]).isEqualTo("ERROR")
+    assertThat(memory.excludedSeries(owner.id)).doesNotContain(pairs[1].first.seriesId)
+    pairs.forEach { assertThat(Files.exists(it.first.path)).isTrue() }
+  }
+
+  @Test
+  fun `staged winner is published and a skipped translation can be forced without displacing existing keeper`() {
+    val library = Library("staged", root.toUri().toURL())
+    val owner = KomgaUser("staged@example.org", "", roles = setOf(UserRoles.ADMIN))
+    libraries.insert(library)
+    users.insert(owner)
+    val existing = indexed(library, "existing", 65230, 8)
+    val pages = content.pages(content.edition(existing.id)!!)
+    val gallery = Gallery(73761, "title", "title", 5, 0, emptyList(), 0, "", 0)
+    val translated = Fingerprint("translation", emptyList(), gallery.id, "staged-checksum", pages.take(5).map { it.copy(exactHash = "edited-" + it.pageNumber) })
+    val longer = translated.copy(pages = pages + pages.take(2).map { it.copy(pageNumber = it.pageNumber + 8) })
+    assertThat(content.suppress(gallery.copy(pages = 10), longer)).isFalse()
+    assertThat(content.suppress(gallery, translated)).isTrue()
+    assertThat(queue.known(gallery.id)).isTrue()
+    val decision = db.fetchOne("SELECT ID,EXACT,MATCHED FROM CONTENT_ACTION WHERE GALLERY_ID=?", gallery.id)!!
+    assertThat(decision.get("EXACT", Int::class.java)).isEqualTo(0)
+    assertThat(decision.get("MATCHED", Int::class.java)).isEqualTo(5)
+    journal.keep(decision.get("ID", String::class.java)!!)
+    assertThat(queue.known(gallery.id)).isFalse()
+    assertThat(content.suppress(gallery, translated)).isFalse()
+    val restored = indexed(library, "forced", 65230, 5)
+    content.keepOnIntake(restored.id, gallery.id, true)
+    assertThat(automation.preview(owner.id, library.id)["filtered"]).isEqualTo(0)
+    assertThat(memory.excludedSeries(owner.id)).doesNotContain(existing.seriesId, restored.seriesId)
+  }
 
   private fun cbz(vararg names: String): ByteArray {
     val output = ByteArrayOutputStream()

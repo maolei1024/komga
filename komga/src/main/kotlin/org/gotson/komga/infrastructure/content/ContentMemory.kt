@@ -9,6 +9,7 @@ import java.util.UUID
 @Service
 class ContentMemory(
   private val db: DSLContext,
+  private val policy: ContentPolicy,
 ) {
   @Transactional
   fun preference(
@@ -147,53 +148,6 @@ class ContentMemory(
     }
   }
 
-  private data class Copy(
-    val series: String,
-    val edition: String,
-    val work: String,
-    val hidden: Boolean,
-    val pending: Boolean,
-  )
-
-  fun excludedSeries(user: String): Set<String> {
-    val copies =
-      db
-        .fetch(
-          """SELECT b.SERIES_ID,b.ID,e.ID AS EDITION,e.WORK_ID,
-        u.COMPLETED_AT IS NOT NULL OR coalesce(u.PREFERENCE,'')='DISLIKE' AS HIDDEN,l.STATE
-      FROM BOOK b LEFT JOIN CONTENT_BOOK_LINK l ON l.BOOK_ID=b.ID LEFT JOIN CONTENT_EDITION e ON e.ID=l.EDITION_ID
-      LEFT JOIN CONTENT_USER_STATE u ON u.WORK_ID=e.WORK_ID AND u.USER_ID=?
-      LEFT JOIN READ_PROGRESS p ON p.BOOK_ID=b.ID AND p.USER_ID=?
-      WHERE b.DELETED_DATE IS NULL ORDER BY CASE WHEN p.COMPLETED=0 THEN 0 ELSE 1 END,b.CREATED_DATE,b.ID""",
-          user,
-          user,
-        ).map { Copy(it.str("SERIES_ID"), it.str("EDITION"), it.str("WORK_ID"), it.num("HIDDEN") == 1, it.str("STATE") == "PENDING") }
-    val seen =
-      db
-        .fetch(
-          """SELECT e.ID FROM CONTENT_USER_STATE u JOIN CONTENT_EDITION e ON e.WORK_ID=u.WORK_ID
-      WHERE u.USER_ID=? AND (u.COMPLETED_AT IS NOT NULL OR u.PREFERENCE='DISLIKE')""",
-          user,
-        ).mapTo(hashSetOf()) { it.str("ID") }
-    val covered = mutableMapOf<String, MutableSet<String>>()
-    db
-      .fetch(
-        """SELECT LEFT_ID,RIGHT_ID,LEFT_PAGES,RIGHT_PAGES,MATCHED FROM CONTENT_RELATION
-      WHERE DECISION='AUTO' AND (2*MATCHED>LEFT_PAGES OR 2*MATCHED>RIGHT_PAGES)""",
-      ).forEach {
-        val left = it.str("LEFT_ID")
-        val right = it.str("RIGHT_ID")
-        if (it.num("MATCHED") * 2 > it.num("LEFT_PAGES")) covered.getOrPut(left) { hashSetOf() }.add(right)
-        if (it.num("MATCHED") * 2 > it.num("RIGHT_PAGES")) covered.getOrPut(right) { hashSetOf() }.add(left)
-      }
-    val series = mutableSetOf<String>()
-    val works = mutableSetOf<String>()
-    for (copy in copies) {
-      if (copy.hidden || copy.pending || covered[copy.edition]?.any { it in seen } == true) continue
-      if (copy.work.isNotEmpty() && !works.add(copy.work)) continue
-      series.add(copy.series)
-      seen.add(copy.edition)
-    }
-    return copies.mapTo(hashSetOf()) { it.series } - series
-  }
+  @Transactional(readOnly = true)
+  fun excludedSeries(user: String): Set<String> = policy.evaluate(user).excludedSeries
 }

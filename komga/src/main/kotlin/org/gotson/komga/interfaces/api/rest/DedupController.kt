@@ -27,6 +27,7 @@ import org.gotson.komga.domain.service.DedupResolutionLifecycle
 import org.gotson.komga.domain.service.DedupResolutionValidationException
 import org.gotson.komga.domain.service.DedupSuggestionPlanner
 import org.gotson.komga.domain.service.DedupWorkLifecycle
+import org.gotson.komga.infrastructure.content.ContentAutomation
 import org.gotson.komga.infrastructure.security.KomgaPrincipal
 import org.gotson.komga.interfaces.api.rest.dto.DedupClusterCoverMemberDto
 import org.gotson.komga.interfaces.api.rest.dto.DedupClusterDetailDto
@@ -94,7 +95,12 @@ class DedupController(
   private val bookRepository: BookRepository,
   private val mediaRepository: MediaRepository,
   private val objectMapper: ObjectMapper,
+  private val automation: ContentAutomation,
 ) {
+  private fun requireLegacyMode() {
+    if (automation.configured()) throw ResponseStatusException(HttpStatus.CONFLICT, "自动去重已接管，旧审核记录仅供查阅")
+  }
+
   @GetMapping("settings")
   fun getSettings(): DedupSettingsDto =
     DedupSettingsDto(
@@ -107,6 +113,7 @@ class DedupController(
   fun updateSettings(
     @Valid @RequestBody update: DedupSettingsUpdateDto,
   ): DedupSettingsDto {
+    requireLegacyMode()
     if (update.libraries
         .map { it.libraryId }
         .distinct()
@@ -275,7 +282,10 @@ class DedupController(
     @AuthenticationPrincipal principal: KomgaPrincipal,
     @PathVariable clusterId: String,
     @Valid @RequestBody request: DedupSuggestedResolutionRequestDto,
-  ): DedupResolutionDto = resolutionLifecycle.createSuggested(clusterId, request.expectedRevision, principal.user.id).toDto()
+  ): DedupResolutionDto {
+    requireLegacyMode()
+    return resolutionLifecycle.createSuggested(clusterId, request.expectedRevision, principal.user.id).toDto()
+  }
 
   @PostMapping("clusters/{clusterId}/resolutions/custom")
   @ResponseStatus(HttpStatus.CREATED)
@@ -284,6 +294,7 @@ class DedupController(
     @PathVariable clusterId: String,
     @Valid @RequestBody request: DedupCustomResolutionRequestDto,
   ): DedupResolutionDto {
+    requireLegacyMode()
     if (request.deleteBookIds.any(String::isBlank)) throw ResponseStatusException(HttpStatus.BAD_REQUEST, "Book IDs cannot be blank")
     return resolutionLifecycle.createCustom(clusterId, request.expectedRevision, request.deleteBookIds, principal.user.id).toDto()
   }
@@ -292,7 +303,10 @@ class DedupController(
   @ResponseStatus(HttpStatus.CREATED)
   fun retryResolution(
     @PathVariable resolutionId: String,
-  ): DedupResolutionDto = resolutionLifecycle.retry(resolutionId).toDto()
+  ): DedupResolutionDto {
+    requireLegacyMode()
+    return resolutionLifecycle.retry(resolutionId).toDto()
+  }
 
   @GetMapping("resolutions")
   fun getResolutions(page: Pageable): Page<DedupResolutionDto> {
