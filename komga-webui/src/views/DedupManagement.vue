@@ -132,7 +132,7 @@ import DedupResolutionResult from '@/components/dedup/DedupResolutionResult.vue'
 
 const api = '/api/v1/dedup/automation'
 interface Entry {
-  id: string, title: string, targetTitle: string, reason: string, state: string, updatedAt: string, error?: string,
+  id: string, title: string, targetTitle: string, reason: string, state: string, updatedAt: Date | string, error?: string,
   matched: number, pages: number, targetPages: number, exact: number, galleryId?: number, bytes: number,
 }
 interface Preview { filtered: number, candidates: number, bytes: number }
@@ -171,7 +171,10 @@ export default Vue.extend({
     formatSize,
     percent(n: number, total: number) { return total ? Math.floor(n * 1000 / total) / 10 : 0 },
     color(item: Entry) { return item.error ? 'error' : item.state === 'KEPT' ? 'success' : item.state === 'DELETED' ? 'warning' : 'primary' },
-    date(s: string) { return s ? new Date(s.includes('T') ? s : s.replace(' ', 'T') + 'Z').toLocaleString() : '' },
+    date(value?: Date | string | null) {
+      if (!value) return ''
+      return (value instanceof Date ? value : new Date(value)).toLocaleString()
+    },
     sides(item: Entry) {
       return [{label: '候选版本', title: item.title, pages: item.pages}, {label: '对照版本', title: item.targetTitle, pages: item.targetPages}]
     },

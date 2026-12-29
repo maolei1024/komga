@@ -1,6 +1,7 @@
 import {shallowMount} from '@vue/test-utils'
 import Vue from 'vue'
 import Dedup from '@/views/DedupManagement.vue'
+import {handleDates} from '@/plugins/http.plugin'
 import {intakeApi} from '@/services/nhentai'
 
 Vue.config.ignoredElements = [/^v-/]
@@ -10,8 +11,9 @@ const flush = () => new Promise(resolve => setTimeout(resolve, 0))
 function setup(state: string) {
   const post = jest.fn().mockResolvedValue({data: {filtered: 5, candidates: 1, bytes: 9000}})
   const settings = {libraryId: 'lib', enabled: true, physical: true}
-  const item = {id: 'item', title: 'short', targetTitle: 'full', galleryId: 456, state, matched: 10, pages: 10, targetPages: 40, exact: 3}
+  const item = {id: 'item', title: 'short', targetTitle: 'full', galleryId: 456, state, matched: 10, pages: 10, targetPages: 40, exact: 3, updatedAt: '2026-12-29T09:39:39Z'}
   const data = {items: [item], total: 1, stats: {filtered: 3, skipped: 2, deleted: 1, errors: 0, bytes: 9000}}
+  handleDates(data)
   const get = jest.fn(async (url: string) => ({data: url.endsWith('settings') ? settings : data}))
   const wrapper = shallowMount(Dedup, {
     mocks: {$http: {get, post}, $t: (key: string) => key, $store: {getters: {getLibraries: []}}},
@@ -24,6 +26,7 @@ describe('Automatic content records', () => {
     const {wrapper, vm, post, get} = setup('FILTERED')
     try {
       await flush()
+      expect(wrapper.find('time').text()).toBe(new Date('2026-12-29T09:39:39Z').toLocaleString())
       expect(wrapper.text()).toContain('10/10 页 · 100%')
       expect(wrapper.text()).toContain('10/40 页 · 25%')
       expect(wrapper.text()).toContain('画面匹配 7 页')
