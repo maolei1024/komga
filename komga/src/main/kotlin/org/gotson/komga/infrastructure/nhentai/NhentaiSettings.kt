@@ -18,6 +18,7 @@ data class IntakeSettings(
   val intervalSeconds: Int,
   val credentialsInvalid: Boolean,
   val nextDownloadAt: Long,
+  val limitedUntil: Long,
 )
 
 @Service
@@ -34,6 +35,7 @@ class NhentaiSettings(
       get("INTERVAL").toIntOrNull() ?: 35,
       get("INVALID") == "true",
       get("NEXT").toLongOrNull() ?: 0,
+      get("LIMIT").toLongOrNull() ?: 0,
     )
 
   fun key(): String = get("API_KEY")

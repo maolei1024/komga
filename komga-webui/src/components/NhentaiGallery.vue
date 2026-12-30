@@ -1,5 +1,5 @@
 <template>
-  <article class="gallery" :class="{expanded: large, selected}">
+  <article class="gallery" :class="{expanded: large, compact: grid, selected}">
     <button class="artwork" :disabled="large" :aria-label="'查看详情 ' + gallery.subtitle" @click="$emit('open')">
       <img v-if="!broken" :src="coverUrl(gallery.id, large)" loading="lazy" alt="" @error="broken = true"/>
       <v-icon v-else large>mdi-image-off-outline</v-icon>
@@ -11,14 +11,16 @@
       </div>
       <p v-if="large && gallery.title !== gallery.subtitle" class="text-body-2 mb-1">{{ gallery.title }}</p>
       <div class="artist text-body-2">
-        <span>{{ names('artist') || '作者未知' }}</span>
+        <span v-if="!artists.length">作者未知</span>
+        <button v-for="artist in artists" :key="artist.raw" class="primary--text mr-1" :title="'加入搜索 · ' + artist.raw"
+                @click="$emit('filter', artist)">{{ original ? artist.raw : artist.label }}</button>
         <span v-if="names('language')"> · {{ names('language') }}</span>
       </div>
       <div class="numbers text-caption">
         <span>{{ gallery.pages }} 页</span>
-        <span>{{ gallery.tagCount == null ? '—' : gallery.tagCount }} 标签</span>
+        <span v-if="!grid">{{ gallery.tagCount == null ? '—' : gallery.tagCount }} 标签</span>
         <span title="收藏数"><v-icon size="14">mdi-heart-outline</v-icon> {{ gallery.favorites.toLocaleString() }}</span>
-        <span>#{{ gallery.id }}</span>
+        <span v-if="!grid">#{{ gallery.id }}</span>
       </div>
       <div v-if="large" class="text-body-2 mb-2">
         <div v-if="gallery.scanlator">翻译组 · {{ gallery.scanlator }}</div>
@@ -28,9 +30,9 @@
         <div v-if="names('category')">分类 · {{ names('category') }}</div>
       </div>
       <div class="chips">
-        <span v-for="tag in visible" :key="tag.raw" class="keyword" :title="tag.raw">{{ original ? tag.raw : tag.label }}</span>
-        <button v-if="!large && tags.length > 5" class="primary--text" @click="expanded = !expanded">
-          {{ expanded ? '收起' : '+' + (tags.length - 5) }}
+        <button v-for="tag in visible" :key="tag.raw" class="keyword" :title="'加入搜索 · ' + tag.raw" @click="$emit('filter', tag)">{{ original ? tag.raw : tag.label }}</button>
+        <button v-if="!large && tags.length > limit" class="primary--text" @click="expanded = !expanded">
+          {{ expanded ? '收起' : '+' + (tags.length - limit) }}
         </button>
       </div>
     </div>
@@ -48,11 +50,14 @@ export default Vue.extend({
     selected: Boolean,
     original: Boolean,
     large: Boolean,
+    grid: Boolean,
   },
   data: () => ({broken: false, expanded: false}),
   computed: {
+    artists(): IntakeTag[] { return this.gallery.tags.filter(tag => tag.type === 'artist') },
+    limit(): number { return this.grid ? 2 : 5 },
     tags(): IntakeTag[] { return this.gallery.tags.filter(tag => tag.type === 'tag') },
-    visible(): IntakeTag[] { return this.large || this.expanded ? this.tags : this.tags.slice(0, 5) },
+    visible(): IntakeTag[] { return this.large || this.expanded ? this.tags : this.tags.slice(0, this.limit) },
   },
   methods: {
     coverUrl,
@@ -74,6 +79,13 @@ export default Vue.extend({
   align-items: start;
 }
 .selected { border-color: var(--v-primary-base, #1976d2); box-shadow: inset 0 0 0 1px var(--v-primary-base, #1976d2); }
+.gallery.compact { display: block; }
+.compact .copy { padding: 9px; }
+.compact .title-link { font-size: 14px; }
+.compact .artist { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.compact .numbers { gap: 0 7px; }
+.compact .chips { gap: 3px; }
+.artist button:hover, .keyword:hover { text-decoration: underline; }
 .expanded { grid-template-columns: 41% minmax(0, 1fr); border: 0; }
 .artwork { width: 100%; aspect-ratio: 5 / 7; background: rgba(128, 128, 128, .10); overflow: hidden; }
 .artwork img { width: 100%; height: 100%; object-fit: contain; display: block; }

@@ -1,5 +1,6 @@
 package org.gotson.komga.infrastructure.nhentai
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import org.gotson.komga.jooq.main.Tables
 import org.jooq.DSLContext
 import org.jooq.Record
@@ -23,9 +24,23 @@ data class IntakeBatch(
   val error: String?,
   val retryAt: Long,
   val createdAt: Long,
+  val sort: String,
+  val goal: Int,
+  val maxDownloads: Int,
+  val downloads: Int,
+  val paused: Boolean,
+  val phase: String?,
+  val endReason: String?,
+  val added: Int,
+  val bytes: Long,
+  val addedBytes: Long,
+  val skipCounts: Map<String, Int>,
+  val currentId: Long?,
+  val planId: String?,
+  val verified: Boolean,
 ) {
   // Selected batches always have items and never scan a page, even if every item is skipped.
-  val allPages: Boolean get() = page > 0 || (total == 0 && skipped == 0)
+  val allPages: Boolean get() = goal == 0 && (page > 0 || (total == 0 && skipped == 0))
 }
 
 data class IntakeBook(
@@ -35,6 +50,7 @@ data class IntakeBook(
   val error: String?,
   val aiStatus: String?,
   val aiError: String?,
+  val outcome: String?,
 )
 
 data class IntakeWork(
@@ -51,11 +67,14 @@ data class IntakeWork(
   val checksum: String?,
   val pages: Int,
   val force: Boolean = false,
+  val filters: IntakeFilters = IntakeFilters(),
 )
 
 @Component
 class NhentaiQueue(
   private val db: DSLContext,
+  private val mapper: ObjectMapper,
+  private val inventory: NhentaiInventory,
 ) {
   fun excluded(ids: List<Long>): Set<Long> =
     ids
@@ -96,17 +115,38 @@ class NhentaiQueue(
     sort: String,
     ids: List<Long>,
     force: Boolean = false,
+    owner: String? = null,
+    goal: Int = 0,
+    maxDownloads: Int = 0,
+    filters: IntakeFilters = IntakeFilters(),
+    planId: String? = null,
   ): String {
+    filters.validate()
+    if (goal != 0) {
+      if (owner.isNullOrBlank() || ids.isNotEmpty() || force) throw IntakeException("请使用独立的按量任务")
+      IntakePlan("", query, sort, goal, maxDownloads, filters).validate()
+    } else if (maxDownloads != 0 || planId != null)
+      throw IntakeException("请指定补书目标")
     val batch = UUID.randomUUID().toString()
     db.execute(
-      "INSERT INTO NHENTAI_BATCH(ID,LIBRARY_ID,MOUNT,QUERY,SORT,STATE,CREATED_AT) VALUES(?,?,?,?,?,?,?)",
+      """INSERT INTO NHENTAI_BATCH(ID,LIBRARY_ID,MOUNT,QUERY,SORT,STATE,CREATED_AT,OWNER_ID,GOAL,MAX_DOWNLOADS,FILTERS,PLAN_ID)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
       batch,
       library,
       mount,
       query,
       sort,
-      if (ids.isEmpty()) "PREPARING" else "READY",
+      when {
+        goal > 0 -> "RUNNING"
+        ids.isEmpty() -> "PREPARING"
+        else -> "READY"
+      },
       System.currentTimeMillis(),
+      owner,
+      goal,
+      maxDownloads,
+      mapper.writeValueAsString(filters),
+      planId,
     )
     if (ids.isNotEmpty()) {
       add(batch, ids.distinct().map { Candidate(it, 0) }, force)
@@ -125,6 +165,7 @@ class NhentaiQueue(
         when {
           db.fetchOne("SELECT 1 FROM NHENTAI_ITEM WHERE GALLERY_ID=? AND STATE IN ('PENDING','WORKING','PUBLISHED')", row.id) != null -> "QUEUED"
           force -> null
+          row.filtered -> "FILTER"
           db.fetchOne("SELECT 1 FROM NHENTAI_HISTORY WHERE GALLERY_ID=?", row.id) != null -> "HISTORY"
           else -> db.fetchOne("SELECT REASON FROM CONTENT_SKIPPED WHERE GALLERY_ID=?", row.id)?.string("REASON")
         }
@@ -147,17 +188,23 @@ class NhentaiQueue(
     result: CandidatePage,
   ) {
     val page = work.page + 1
+    val exhausted = page >= result.totalPages || result.results.isEmpty()
     val updated =
       db.execute(
-        """UPDATE NHENTAI_BATCH SET PAGE=?,TOTAL_PAGES=?,STATE=?,ERROR=NULL,ATTEMPTS=0,RETRY_AT=0
-         WHERE ID=? AND PAGE=? AND STATE='PREPARING'""",
+        """UPDATE NHENTAI_BATCH SET PAGE=?,TOTAL_PAGES=?,EXHAUSTED=?,PHASE=NULL,PAUSED=CASE WHEN GOAL=0 AND ? THEN 0 ELSE PAUSED END,STATE=CASE WHEN GOAL>0 THEN 'RUNNING' WHEN ? THEN 'READY' ELSE 'PREPARING' END,
+         ERROR=NULL,ATTEMPTS=0,RETRY_AT=0 WHERE ID=? AND PAGE=? AND (STATE='PREPARING' OR (GOAL>0 AND STATE='RUNNING' AND EXHAUSTED=0))""",
         page,
         result.totalPages,
-        if (page >= result.totalPages || result.results.isEmpty()) "READY" else "PREPARING",
+        exhausted,
+        exhausted,
+        exhausted,
         work.batch,
         work.page,
       )
-    if (updated == 1) add(work.batch, result.results)
+    if (updated == 1) {
+      add(work.batch, result.results)
+      settle(work.batch)
+    }
   }
 
   @Transactional
@@ -183,33 +230,78 @@ class NhentaiQueue(
     from: String,
     to: String,
   ) {
-    if (db.execute("UPDATE NHENTAI_BATCH SET STATE=?,ATTEMPTS=0,RETRY_AT=0,ERROR=NULL WHERE ID=? AND STATE=?", to, batch, from) == 0) {
+    if (db.execute("UPDATE NHENTAI_BATCH SET STATE=?,PAUSED=0,ATTEMPTS=0,RETRY_AT=0,ERROR=NULL WHERE ID=? AND STATE=?", to, batch, from) == 0) {
       throw IntakeException("任务已变更，请刷新", 409)
     }
+  }
+
+  fun pause(
+    batch: String,
+    paused: Boolean,
+  ) {
+    if (db.execute("UPDATE NHENTAI_BATCH SET PAUSED=? WHERE ID=? AND STATE IN ('RUNNING','PREPARING') AND PAUSED<>?", paused, batch, paused) != 1)
+      throw IntakeException("任务已变更，请刷新", 409)
   }
 
   @Transactional
   fun cancel(batch: String) {
     // Finish a file already being published, but never start another one.
-    db.execute("UPDATE NHENTAI_BATCH SET STATE='CANCELLED',ERROR=NULL,RETRY_AT=0 WHERE ID=? AND STATE IN ('RUNNING','READY','PREPARING','PREVIEW_FAILED')", batch)
-    db.execute("UPDATE NHENTAI_ITEM SET STATE='SKIPPED' WHERE BATCH_ID=? AND STATE IN ('PREVIEW','PENDING')", batch)
-    db.execute("UPDATE NHENTAI_ITEM SET STATE='SKIPPED' WHERE BATCH_ID=? AND STATE='WORKING' AND TARGET IS NULL", batch)
+    db.execute("UPDATE NHENTAI_BATCH SET STATE='CANCELLED',PAUSED=0,PHASE=NULL,ERROR=NULL,RETRY_AT=0 WHERE ID=? AND STATE IN ('RUNNING','READY','PREPARING','PREVIEW_FAILED')", batch)
+    db.execute("UPDATE NHENTAI_ITEM SET OUTCOME='UNVERIFIED' WHERE BATCH_ID=? AND OUTCOME='VERIFYING'", batch)
+    db.execute("UPDATE NHENTAI_ITEM SET STATE='SKIPPED',SKIP_REASON='CANCELLED' WHERE BATCH_ID=? AND STATE IN ('PREVIEW','PENDING')", batch)
+    db.execute("UPDATE NHENTAI_ITEM SET STATE='SKIPPED',SKIP_REASON='CANCELLED' WHERE BATCH_ID=? AND STATE='WORKING' AND TARGET IS NULL", batch)
   }
 
   @Transactional
-  fun retry(batch: String) {
-    if (db.execute("UPDATE NHENTAI_BATCH SET STATE='PREPARING',ERROR=NULL,RETRY_AT=0,ATTEMPTS=0 WHERE ID=? AND STATE='PREVIEW_FAILED'", batch) > 0) return
+  fun retry(
+    batch: String,
+    galleryId: Long? = null,
+  ) {
+    if (galleryId == null && db.execute("UPDATE NHENTAI_BATCH SET STATE=CASE WHEN GOAL>0 THEN 'RUNNING' ELSE 'PREPARING' END,PAUSED=0,PHASE=NULL,ERROR=NULL,RETRY_AT=0,ATTEMPTS=0 WHERE ID=? AND STATE='PREVIEW_FAILED'", batch) > 0) return
+    // A user retry after a goal run is a new selection, never an extension of
+    // the original target or download budget. Published files only need registration.
+    val retryId = UUID.randomUUID().toString()
     if (db.execute(
-        """UPDATE NHENTAI_BATCH SET STATE='RUNNING',ERROR=NULL,RETRY_AT=0,ATTEMPTS=0
-           WHERE ID=? AND STATE IN ('COMPLETED','CANCELLED') AND EXISTS
-           (SELECT 1 FROM NHENTAI_ITEM WHERE BATCH_ID=? AND STATE IN ('FAILED','REGISTRATION_FAILED'))""",
+        """INSERT INTO NHENTAI_BATCH(ID,LIBRARY_ID,MOUNT,QUERY,SORT,STATE,CREATED_AT,OWNER_ID,FILTERS)
+        SELECT ?,LIBRARY_ID,MOUNT,QUERY,SORT,'RUNNING',?,OWNER_ID,FILTERS FROM NHENTAI_BATCH
+        WHERE ID=? AND GOAL>0 AND STATE IN ('COMPLETED','CANCELLED')""",
+        retryId,
+        System.currentTimeMillis(),
         batch,
+      ) == 1
+    ) {
+      val copied =
+        db.execute(
+          """INSERT OR IGNORE INTO NHENTAI_ITEM(BATCH_ID,GALLERY_ID,PAGES,STATE,TITLE,TARGET,CHECKSUM)
+        SELECT ?,GALLERY_ID,PAGES,CASE WHEN STATE='REGISTRATION_FAILED' THEN 'PUBLISHED' ELSE 'PREVIEW' END,TITLE,
+        CASE WHEN STATE='REGISTRATION_FAILED' THEN TARGET END,CASE WHEN STATE='REGISTRATION_FAILED' THEN CHECKSUM END
+        FROM NHENTAI_ITEM WHERE BATCH_ID=? AND STATE IN ('FAILED','REGISTRATION_FAILED') AND (? IS NULL OR GALLERY_ID=?)
+        AND NOT EXISTS (SELECT 1 FROM NHENTAI_ITEM other WHERE other.GALLERY_ID=NHENTAI_ITEM.GALLERY_ID AND other.STATE IN ('DONE','PENDING','WORKING','PUBLISHED'))""",
+          retryId,
+          batch,
+          galleryId,
+          galleryId,
+        )
+      if (copied == 0) throw IntakeException("失败项已处理或正在重试", 409)
+      enqueue(retryId)
+      return
+    }
+    if (db.execute(
+        """UPDATE NHENTAI_BATCH SET STATE='RUNNING',PAUSED=0,PHASE=NULL,ERROR=NULL,RETRY_AT=0,ATTEMPTS=0,
+      EXHAUSTED=1,END_REASON='RETRY' WHERE ID=? AND STATE IN ('COMPLETED','CANCELLED')""",
         batch,
-      ) == 0
+      ) != 1
     )
       throw IntakeException("没有可重试的任务", 409)
-    db.execute("UPDATE NHENTAI_ITEM SET STATE='PUBLISHED',ERROR=NULL WHERE BATCH_ID=? AND STATE='REGISTRATION_FAILED'", batch)
-    db.execute("UPDATE NHENTAI_ITEM SET STATE='PREVIEW',ERROR=NULL WHERE BATCH_ID=? AND STATE='FAILED'", batch)
+    val updated =
+      db.execute(
+        """UPDATE NHENTAI_ITEM SET STATE=CASE WHEN STATE='REGISTRATION_FAILED' THEN 'PUBLISHED' ELSE 'PREVIEW' END,ERROR=NULL
+      WHERE BATCH_ID=? AND STATE IN ('FAILED','REGISTRATION_FAILED') AND (? IS NULL OR GALLERY_ID=?)""",
+        batch,
+        galleryId,
+        galleryId,
+      )
+    if (updated == 0) throw IntakeException("没有可重试的作品", 409)
     enqueue(batch)
   }
 
@@ -234,7 +326,7 @@ class NhentaiQueue(
       }
     val rows =
       db
-        .select(b.ID, b.LIBRARY_ID, b.QUERY, b.STATE, b.PAGE, b.TOTAL_PAGES, b.ERROR, retryAt, createdAt)
+        .select(b.ID, b.LIBRARY_ID, b.QUERY, b.STATE, b.PAGE, b.TOTAL_PAGES, b.ERROR, retryAt, createdAt, b.SORT, b.GOAL, b.MAX_DOWNLOADS, b.DOWNLOADS, b.PAUSED, b.PHASE, b.END_REASON, b.PLAN_ID, b.OWNER_ID)
         .from(b)
         .where(filter)
         .orderBy(b.CREATED_AT.desc())
@@ -244,7 +336,10 @@ class NhentaiQueue(
         db.fetchOne(
           """SELECT count(*) AS N, sum(STATE='SKIPPED') AS SKIPPED, sum(STATE='DONE') AS DONE,
            sum(STATE IN ('FAILED','REGISTRATION_FAILED')) AS FAILED,
-           sum(CASE WHEN STATE!='SKIPPED' THEN PAGES ELSE 0 END) AS PAGES, max(ERROR) AS ERROR
+           sum(CASE WHEN STATE!='SKIPPED' THEN PAGES ELSE 0 END) AS PAGES, max(ERROR) AS ERROR,
+           sum(OUTCOME='ADDED') AS ADDED,CAST(sum(FILE_BYTES) AS TEXT) AS BYTES,
+           CAST(sum(CASE WHEN OUTCOME='ADDED' THEN FILE_BYTES ELSE 0 END) AS TEXT) AS ADDED_BYTES,
+           max(CASE WHEN STATE IN ('WORKING','PUBLISHED') OR OUTCOME='VERIFYING' THEN GALLERY_ID END) AS CURRENT_ID
            FROM NHENTAI_ITEM WHERE BATCH_ID=?""",
           row[b.ID],
         )!!
@@ -263,6 +358,25 @@ class NhentaiQueue(
         row[b.ERROR] ?: count.get("ERROR") as String?,
         row[retryAt],
         row[createdAt],
+        row[b.SORT],
+        row[b.GOAL],
+        row[b.MAX_DOWNLOADS],
+        row[b.DOWNLOADS],
+        row[b.PAUSED] == 1,
+        row[b.PHASE],
+        row[b.END_REASON],
+        count.int("ADDED"),
+        count.long("BYTES"),
+        count.long("ADDED_BYTES"),
+        db
+          .fetch(
+            """SELECT coalesce(SKIP_REASON,'CANCELLED') AS REASON,count(*) AS N
+        FROM NHENTAI_ITEM WHERE BATCH_ID=? AND STATE='SKIPPED' GROUP BY 1""",
+            row[b.ID],
+          ).associate { it.string("REASON") to it.int("N") },
+        count.get("CURRENT_ID", Long::class.javaObjectType),
+        row[b.PLAN_ID],
+        row[b.OWNER_ID] != null,
       )
     }
   }
@@ -270,7 +384,7 @@ class NhentaiQueue(
   fun books(batch: String): List<IntakeBook> =
     db
       .fetch(
-        """SELECT i.GALLERY_ID,COALESCE(NULLIF(m.TITLE,''),i.TITLE) AS TITLE,b.ID AS BOOK_ID,i.ERROR,
+        """SELECT i.GALLERY_ID,COALESCE(NULLIF(m.TITLE,''),i.TITLE) AS TITLE,b.ID AS BOOK_ID,i.ERROR,i.OUTCOME,
            CASE WHEN e.STATUS='STALE' AND e.RESULT_JSON IS NOT NULL THEN NULL ELSE e.STATUS END AS AI_STATUS,
            e.LAST_ERROR AS AI_ERROR FROM NHENTAI_ITEM i
          LEFT JOIN BOOK b ON i.BOOK_ID=b.ID AND b.DELETED_DATE IS NULL
@@ -287,6 +401,7 @@ class NhentaiQueue(
           it.get("ERROR") as String?,
           it.get("AI_STATUS") as String?,
           it.get("AI_ERROR") as String?,
+          it.get("OUTCOME") as String?,
         )
       }
 
@@ -301,9 +416,10 @@ class NhentaiQueue(
 
   fun hasWork(): Boolean =
     db.fetchOne(
-      """SELECT 1 FROM NHENTAI_BATCH WHERE STATE IN ('RUNNING','PREPARING')
-         OR (STATE='CANCELLED' AND EXISTS (SELECT 1 FROM NHENTAI_ITEM
-         WHERE BATCH_ID=NHENTAI_BATCH.ID AND STATE IN ('WORKING','PUBLISHED'))) LIMIT 1""",
+      """SELECT 1 FROM NHENTAI_BATCH WHERE (STATE IN ('RUNNING','PREPARING') AND PAUSED=0)
+         OR PHASE='VERIFYING'
+         OR ((STATE='CANCELLED' OR PAUSED=1) AND EXISTS (SELECT 1 FROM NHENTAI_ITEM
+         WHERE BATCH_ID=NHENTAI_BATCH.ID AND STATE IN ('WORKING','PUBLISHED') AND TARGET IS NOT NULL)) LIMIT 1""",
     ) != null
 
   @Transactional
@@ -312,12 +428,20 @@ class NhentaiQueue(
     canRequest: Boolean,
     canDownload: Boolean,
   ): IntakeWork? {
+    val waiting = db.fetch("SELECT ID,OWNER_ID FROM NHENTAI_BATCH WHERE PHASE='VERIFYING' AND STATE='RUNNING' ORDER BY CREATED_AT")
+    for (row in waiting) {
+      val batch = row.string("ID")
+      if (!inventory.verify(batch, row.string("OWNER_ID"))) continue
+      db.execute("UPDATE NHENTAI_BATCH SET PHASE=NULL WHERE ID=?", batch)
+      settle(batch)
+      break
+    }
     val row =
       db.fetchOne(
-        """SELECT b.*,i.GALLERY_ID,i.STATE AS PHASE,i.TARGET,i.CHECKSUM,i.PAGES,i.FORCE_INTAKE
+        """SELECT b.*,i.GALLERY_ID,i.STATE AS ITEM_PHASE,i.TARGET,i.CHECKSUM,i.PAGES,i.FORCE_INTAKE
          FROM NHENTAI_BATCH b LEFT JOIN NHENTAI_ITEM i ON i.BATCH_ID=b.ID AND i.STATE IN ('WORKING','PUBLISHED','PENDING')
-         WHERE b.RETRY_AT<=? AND (
-            (b.STATE='PREPARING' AND ?)
+         WHERE b.RETRY_AT<=? AND (b.PAUSED=0 OR i.TARGET IS NOT NULL) AND coalesce(b.PHASE,'')<>'VERIFYING' AND (
+            ((b.STATE='PREPARING' OR (b.STATE='RUNNING' AND b.GOAL>0 AND b.EXHAUSTED=0 AND i.GALLERY_ID IS NULL)) AND ?)
             OR (b.STATE IN ('RUNNING','CANCELLED') AND i.GALLERY_ID IS NOT NULL AND (i.STATE='PUBLISHED' OR i.TARGET IS NOT NULL OR ?)))
          ORDER BY i.TARGET IS NOT NULL DESC,b.STATE='PREPARING' ASC,b.CREATED_AT,i.rowid LIMIT 1""",
         now,
@@ -327,9 +451,18 @@ class NhentaiQueue(
     // A preview has no item yet. A primitive Long converts SQL NULL to 0.
     val id = row.get("GALLERY_ID", Long::class.javaObjectType)
     val batch = row.string("ID")
-    if (id != null && row.string("PHASE") == "PENDING") {
+    if (id != null && row.string("ITEM_PHASE") == "PENDING") {
       db.execute("UPDATE NHENTAI_ITEM SET STATE='WORKING' WHERE BATCH_ID=? AND GALLERY_ID=?", batch, id)
     }
+    db.execute(
+      "UPDATE NHENTAI_BATCH SET PHASE=? WHERE ID=?",
+      when {
+        id == null -> "SCANNING"
+        row["TARGET"] != null -> "REGISTERING"
+        else -> "DETAIL"
+      },
+      batch,
+    )
     return IntakeWork(
       batch,
       row.string("LIBRARY_ID"),
@@ -339,12 +472,37 @@ class NhentaiQueue(
       row.int("PAGE"),
       row.int("ATTEMPTS"),
       id,
-      row.string("PHASE") == "PUBLISHED",
+      row.string("ITEM_PHASE") == "PUBLISHED",
       row.get("TARGET") as String?,
       row.get("CHECKSUM") as String?,
       row.int("PAGES"),
       row.int("FORCE_INTAKE") == 1,
+      mapper.readValue(row.string("FILTERS"), IntakeFilters::class.java),
     )
+  }
+
+  fun stage(
+    work: IntakeWork,
+    phase: String,
+  ) {
+    db.execute("UPDATE NHENTAI_BATCH SET PHASE=? WHERE ID=? AND STATE='RUNNING'", phase, work.batch)
+  }
+
+  @Transactional
+  fun startDownload(work: IntakeWork): Boolean {
+    if (!active(work)) return false
+    val updated =
+      db.execute(
+        """UPDATE NHENTAI_BATCH SET PHASE='DOWNLOADING',DOWNLOADS=DOWNLOADS+1
+      WHERE ID=? AND STATE='RUNNING' AND PAUSED=0 AND (MAX_DOWNLOADS=0 OR DOWNLOADS<MAX_DOWNLOADS)""",
+        work.batch,
+      )
+    if (updated == 0) {
+      db.execute("UPDATE NHENTAI_BATCH SET PHASE=NULL WHERE ID=?", work.batch)
+      db.execute("UPDATE NHENTAI_ITEM SET STATE='PENDING' WHERE BATCH_ID=? AND GALLERY_ID=? AND STATE='WORKING' AND TARGET IS NULL", work.batch, work.id)
+      settle(work.batch)
+    }
+    return updated == 1
   }
 
   fun active(work: IntakeWork) =
@@ -374,6 +532,7 @@ class NhentaiQueue(
     db.execute("INSERT OR IGNORE INTO NHENTAI_HISTORY(GALLERY_ID) VALUES(?)", id)
   }
 
+  @Transactional
   fun resetTarget(work: IntakeWork) {
     db.execute(
       """UPDATE NHENTAI_ITEM SET TARGET=NULL,CHECKSUM=NULL,
@@ -383,6 +542,7 @@ class NhentaiQueue(
       work.batch,
       work.id,
     )
+    settle(work.batch)
   }
 
   @Transactional
@@ -397,30 +557,62 @@ class NhentaiQueue(
     bookId: String? = null,
     error: String? = null,
     reason: String? = null,
+    bytes: Long = 0L,
   ) {
     db.execute(
       """UPDATE NHENTAI_ITEM SET STATE=CASE WHEN ? IS NOT NULL THEN 'DONE' WHEN ? IS NULL THEN 'SKIPPED'
-         WHEN STATE='PUBLISHED' THEN 'REGISTRATION_FAILED' ELSE 'FAILED' END,BOOK_ID=?,ERROR=?,SKIP_REASON=?
+         WHEN STATE='PUBLISHED' THEN 'REGISTRATION_FAILED' ELSE 'FAILED' END,BOOK_ID=?,ERROR=?,SKIP_REASON=?,FILE_BYTES=?,FINISHED_AT=CURRENT_TIMESTAMP,
+         OUTCOME=CASE WHEN ? IS NOT NULL AND EXISTS (SELECT 1 FROM NHENTAI_BATCH b WHERE b.ID=BATCH_ID AND b.OWNER_ID IS NOT NULL AND b.STATE='RUNNING') THEN 'VERIFYING' END
          WHERE BATCH_ID=? AND GALLERY_ID=? AND STATE IN ('WORKING','PUBLISHED')""",
       bookId,
       error,
       bookId,
       error,
       reason,
+      bytes,
+      bookId,
       work.batch,
       work.id,
     )
-    db.execute("UPDATE NHENTAI_BATCH SET ATTEMPTS=0,ERROR=NULL,RETRY_AT=0 WHERE ID=?", work.batch)
+    db.execute("UPDATE NHENTAI_BATCH SET PHASE=NULL,ATTEMPTS=0,ERROR=NULL,RETRY_AT=0 WHERE ID=?", work.batch)
     settle(work.batch)
   }
 
+  // Keep the rest of a source page as a private buffer. Reserve only the next
+  // ID, so a small target never monopolizes the whole page across batches.
   private fun settle(batch: String) {
-    db.execute(
-      """UPDATE NHENTAI_BATCH SET STATE='COMPLETED' WHERE ID=? AND STATE='RUNNING'
-         AND NOT EXISTS (SELECT 1 FROM NHENTAI_ITEM WHERE BATCH_ID=? AND STATE IN ('PENDING','WORKING','PUBLISHED'))""",
-      batch,
-      batch,
-    )
+    val row = db.fetchOne("SELECT GOAL,EXHAUSTED,MAX_DOWNLOADS,DOWNLOADS,END_REASON FROM NHENTAI_BATCH WHERE ID=? AND STATE='RUNNING'", batch) ?: return
+    if (db.fetchOne("SELECT 1 FROM NHENTAI_ITEM WHERE BATCH_ID=? AND OUTCOME='VERIFYING' LIMIT 1", batch) != null) {
+      stageVerification(batch)
+      return
+    }
+    val goal = row.int("GOAL")
+    val added = if (goal > 0) db.fetchOne("SELECT count(*) AS N FROM NHENTAI_ITEM WHERE BATCH_ID=? AND OUTCOME='ADDED'", batch)!!.int("N") else 0
+    val reason =
+      when {
+        row.string("END_REASON") == "RETRY" -> "RETRY"
+        goal > 0 && added >= goal -> "GOAL"
+        row.int("MAX_DOWNLOADS") > 0 && row.int("DOWNLOADS") >= row.int("MAX_DOWNLOADS") -> "LIMIT"
+        else -> null
+      }
+    if (reason == "LIMIT" || reason == "GOAL") {
+      db.execute("UPDATE NHENTAI_ITEM SET STATE='SKIPPED',SKIP_REASON=? WHERE BATCH_ID=? AND STATE IN ('PENDING','PREVIEW')", reason, batch)
+    }
+    if (db.fetchOne("SELECT 1 FROM NHENTAI_ITEM WHERE BATCH_ID=? AND STATE IN ('PENDING','WORKING','PUBLISHED') LIMIT 1", batch) != null) return
+    if (goal > 0 && reason == null) {
+      while (true) {
+        val candidate = db.fetchOne("SELECT GALLERY_ID FROM NHENTAI_ITEM WHERE BATCH_ID=? AND STATE='PREVIEW' ORDER BY rowid LIMIT 1", batch) ?: break
+        val id = candidate.long("GALLERY_ID")
+        if (!known(id) && db.execute("UPDATE OR IGNORE NHENTAI_ITEM SET STATE='PENDING' WHERE BATCH_ID=? AND GALLERY_ID=?", batch, id) == 1) return
+        db.execute("UPDATE NHENTAI_ITEM SET STATE='SKIPPED',SKIP_REASON='KNOWN' WHERE BATCH_ID=? AND GALLERY_ID=?", batch, id)
+      }
+      if (row.int("EXHAUSTED") == 0) return
+    }
+    db.execute("UPDATE NHENTAI_BATCH SET STATE='COMPLETED',PHASE=NULL,PAUSED=0,END_REASON=? WHERE ID=?", reason ?: if (goal > 0)"EXHAUSTED" else "DONE", batch)
+  }
+
+  private fun stageVerification(batch: String) {
+    db.execute("UPDATE NHENTAI_BATCH SET PHASE='VERIFYING' WHERE ID=?", batch)
   }
 
   @Transactional
@@ -428,18 +620,24 @@ class NhentaiQueue(
     work: IntakeWork,
     failure: IntakeException,
   ) {
+    if (work.id != null && work.target == null && db.fetchOne(
+        "SELECT 1 FROM NHENTAI_BATCH WHERE ID=? AND MAX_DOWNLOADS>0 AND DOWNLOADS>=MAX_DOWNLOADS AND PHASE='DOWNLOADING'",
+        work.batch,
+      ) != null
+    )
+      return finish(work, error = failure.message)
     val wait = failure.status == 429 || failure.status == 401
     if (wait || (failure.status >= 500 && work.attempts < 2)) {
       val retryAt = if (wait) failure.retryAt else System.currentTimeMillis() + 30000L * (work.attempts + 1)
       db.execute(
-        "UPDATE NHENTAI_BATCH SET ERROR=?,RETRY_AT=?,ATTEMPTS=ATTEMPTS+? WHERE ID=?",
+        "UPDATE NHENTAI_BATCH SET ERROR=?,PHASE=NULL,RETRY_AT=?,ATTEMPTS=ATTEMPTS+? WHERE ID=? AND STATE IN ('RUNNING','PREPARING','CANCELLED')",
         failure.message,
         retryAt,
         if (wait) 0 else 1,
         work.batch,
       )
     } else if (work.id == null) {
-      db.execute("UPDATE NHENTAI_BATCH SET STATE='PREVIEW_FAILED',ERROR=? WHERE ID=? AND STATE='PREPARING'", failure.message, work.batch)
+      db.execute("UPDATE NHENTAI_BATCH SET STATE='PREVIEW_FAILED',PAUSED=0,PHASE=NULL,ERROR=? WHERE ID=? AND STATE IN ('PREPARING','RUNNING')", failure.message, work.batch)
     } else {
       finish(work, error = failure.message)
     }

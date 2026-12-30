@@ -75,6 +75,8 @@ internal data class ContentChoice(
 internal data class ContentSelection(
   val filtered: Map<String, ContentChoice>,
   val excludedSeries: Set<String>,
+  val visibleBooks: List<EditionCopy>,
+  val upgrades: Set<String> = emptySet(),
 )
 
 internal object EditionSelector {
@@ -101,7 +103,7 @@ internal object EditionSelector {
     copies: Collection<EditionCopy>,
     links: Map<String, Map<String, Overlap>>,
   ): ContentSelection {
-    val visible = hashSetOf<String>()
+    val visible = mutableListOf<EditionCopy>()
     val excluded = copies.mapTo(hashSetOf()) { it.series }
     val references = copies.filter { it.history }.associateByTo(hashMapOf()) { it.id }
     val works = hashMapOf<String, EditionCopy>()
@@ -110,7 +112,7 @@ internal object EditionSelector {
       if (book.history || !book.ready || book.book.isEmpty()) continue
       // Restoring a hidden copy should not turn its former keeper into a deletion candidate.
       if (book.pinned) {
-        visible.add(book.series)
+        visible.add(book)
         continue
       }
       val choice =
@@ -134,13 +136,13 @@ internal object EditionSelector {
         choice != null -> filtered[book.id] = choice
         same != null -> filtered[book.id] = ContentChoice(book, same, Overlap(book.pages, same.pages, 0, 0, false), "WORK")
         else -> {
-          visible.add(book.series)
+          visible.add(book)
           works.putIfAbsent(book.work, book)
           references[book.id] = book
         }
       }
     }
-    return ContentSelection(filtered, excluded - visible - "")
+    return ContentSelection(filtered, excluded - visible.map { it.series }.toSet() - "", visible)
   }
 }
 
@@ -153,6 +155,8 @@ class ContentPolicy(
     user: String?,
     incoming: Fingerprint? = null,
     hits: List<ContentHit> = emptyList(),
+    intakeBooks: Set<String> = emptySet(),
+    priorUpgrades: Set<String> = emptySet(),
   ): ContentSelection {
     val links = hashMapOf<String, MutableMap<String, Overlap>>()
     val manual = hashSetOf<String>()
@@ -273,7 +277,20 @@ class ContentPolicy(
         }.toMutableList()
     copies.addAll(history.values)
     if (incoming != null) copies.add(EditionCopy(STAGED, counts[STAGED] ?: incoming.pages.size, book = STAGED, title = incoming.title, width = incoming.width, source = incoming.source))
-    return EditionSelector.select(copies, links)
+    val current = EditionSelector.select(copies, links)
+    if (intakeBooks.isEmpty()) return current
+    // Compare the same snapshot with and without this batch. Replacing an already
+    // visible translation does not add a recommendation slot.
+    val before = EditionSelector.select(copies.filterNot { it.book in intakeBooks }, links)
+    val existing = before.visibleBooks.filter { it.mediaReady && !it.reading }
+    val existingIds = existing.mapTo(hashSetOf()) { it.id }
+    val existingSeries = existing.mapTo(hashSetOf()) { it.series }
+    val upgrades =
+      current.filtered.values
+        .filter { (it.candidate.id in existingIds || it.candidate.book in priorUpgrades) && it.target.book in intakeBooks }
+        .mapTo(hashSetOf()) { it.target.book }
+    current.visibleBooks.filter { it.book in intakeBooks && it.series in existingSeries }.mapTo(upgrades) { it.book }
+    return current.copy(upgrades = upgrades)
   }
 
   companion object {

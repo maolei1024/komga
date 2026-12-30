@@ -2,12 +2,19 @@ package org.gotson.komga.interfaces.api.rest
 
 import com.fasterxml.jackson.annotation.JsonProperty
 import org.gotson.komga.infrastructure.nhentai.IntakeException
+import org.gotson.komga.infrastructure.nhentai.IntakeFilters
+import org.gotson.komga.infrastructure.nhentai.IntakePlan
 import org.gotson.komga.infrastructure.nhentai.NhentaiClient
+import org.gotson.komga.infrastructure.nhentai.NhentaiInventory
+import org.gotson.komga.infrastructure.nhentai.NhentaiPlans
 import org.gotson.komga.infrastructure.nhentai.NhentaiQueue
 import org.gotson.komga.infrastructure.nhentai.NhentaiSettings
+import org.gotson.komga.infrastructure.security.KomgaPrincipal
 import org.springframework.http.CacheControl
 import org.springframework.http.ResponseEntity
 import org.springframework.security.access.prepost.PreAuthorize
+import org.springframework.security.core.annotation.AuthenticationPrincipal
+import org.springframework.web.bind.annotation.DeleteMapping
 import org.springframework.web.bind.annotation.ExceptionHandler
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
@@ -26,6 +33,8 @@ class NhentaiController(
   private val settings: NhentaiSettings,
   private val client: NhentaiClient,
   private val queue: NhentaiQueue,
+  private val plans: NhentaiPlans,
+  private val inventory: NhentaiInventory,
 ) {
   class UpdateSettings(
     val libraryId: String,
@@ -41,6 +50,9 @@ class NhentaiController(
     val ids: List<Long> = emptyList(),
     val allPages: Boolean = false,
     val force: Boolean = false,
+    val goal: Int = 0,
+    val maxDownloads: Int = 0,
+    val filters: IntakeFilters = IntakeFilters(),
   )
 
   @ExceptionHandler(IntakeException::class)
@@ -72,7 +84,47 @@ class NhentaiController(
     @RequestParam(defaultValue = "popular") sort: String,
     @RequestParam(defaultValue = "1") page: Int,
     @RequestParam(defaultValue = "false") refresh: Boolean,
-  ) = client.search(query.trim(), sort, page, queue::excluded, refresh)
+    @RequestParam(defaultValue = "0") minPages: Int,
+    @RequestParam(defaultValue = "0") maxPages: Int,
+    @RequestParam(defaultValue = "0") minFavorites: Int,
+    @RequestParam(defaultValue = "false") chineseOnly: Boolean,
+    @RequestParam(defaultValue = "") excludeTags: String,
+  ) = client.search(query.trim(), sort, page, queue::excluded, refresh, IntakeFilters(minPages, maxPages, minFavorites, chineseOnly, excludeTags))
+
+  @GetMapping("overview")
+  fun overview(
+    @AuthenticationPrincipal principal: KomgaPrincipal,
+  ) = inventory.summary(principal.user.id, settings.read().libraryId)
+
+  @GetMapping("plans")
+  fun plans(
+    @AuthenticationPrincipal principal: KomgaPrincipal,
+  ) = plans.list(principal.user.id, settings.read().libraryId)
+
+  @PostMapping("plans")
+  fun save(
+    @AuthenticationPrincipal principal: KomgaPrincipal,
+    @RequestBody plan: IntakePlan,
+  ): Map<String, String> {
+    val library = settings.library(settings.read().libraryId)
+    return mapOf("id" to plans.save(principal.user.id, library.id, plan))
+  }
+
+  @DeleteMapping("plans/{id}")
+  fun delete(
+    @AuthenticationPrincipal principal: KomgaPrincipal,
+    @PathVariable id: String,
+  ) = plans.delete(principal.user.id, settings.read().libraryId, id)
+
+  @PostMapping("plans/{id}/run")
+  fun run(
+    @AuthenticationPrincipal principal: KomgaPrincipal,
+    @PathVariable id: String,
+  ): Map<String, String> {
+    val library = settings.read().libraryId
+    val plan = plans.list(principal.user.id, library).find { it.id == id } ?: throw IntakeException("方案不存在", 404)
+    return submit(principal.user.id, CreateBatch(plan.query, plan.sort, goal = plan.goal, maxDownloads = plan.maxDownloads, filters = plan.filters), id, library)
+  }
 
   @GetMapping("galleries/{id}")
   fun gallery(
@@ -94,16 +146,25 @@ class NhentaiController(
 
   @PostMapping("batches")
   fun create(
+    @AuthenticationPrincipal principal: KomgaPrincipal,
     @RequestBody input: CreateBatch,
+  ) = submit(principal.user.id, input)
+
+  private fun submit(
+    user: String,
+    input: CreateBatch,
+    planId: String? = null,
+    expectedLibrary: String? = null,
   ): Map<String, String> {
     if (input.query.isBlank() || input.query.length > 500 || input.sort !in setOf("popular", "date") ||
-      (input.force && input.ids.size != 1) || input.allPages != input.ids.isEmpty() || input.ids.size > 10000 || input.ids.any { it <= 0 }
+      (input.force && input.ids.size != 1) || listOf(input.allPages, input.goal > 0, input.ids.isNotEmpty()).count { it } != 1 || input.ids.size > 10000 || input.ids.any { it <= 0 }
     )
       throw IntakeException("请检查搜索条件和所选作品")
     val config = settings.read()
     if (!config.apiKeyConfigured || config.credentialsInvalid) throw IntakeException("请先设置有效的 API Key")
+    if (expectedLibrary != null && expectedLibrary != config.libraryId) throw IntakeException("书库已切换，请刷新", 409)
     val library = settings.library(config.libraryId)
-    return mapOf("id" to queue.create(library.id, settings.configuredMount(library), input.query.trim(), input.sort, input.ids, input.force))
+    return mapOf("id" to queue.create(library.id, settings.configuredMount(library), input.query.trim(), input.sort, input.ids, input.force, user, input.goal, input.maxDownloads, input.filters, planId))
   }
 
   @GetMapping("batches")
@@ -122,7 +183,18 @@ class NhentaiController(
   @PostMapping("batches/{id}/retry")
   fun retry(
     @PathVariable id: String,
-  ) = queue.retry(id)
+    @RequestParam(required = false) galleryId: Long?,
+  ) = queue.retry(id, galleryId)
+
+  @PostMapping("batches/{id}/pause")
+  fun pause(
+    @PathVariable id: String,
+  ) = queue.pause(id, true)
+
+  @PostMapping("batches/{id}/resume")
+  fun resume(
+    @PathVariable id: String,
+  ) = queue.pause(id, false)
 
   @PostMapping("batches/{id}/cancel")
   fun cancel(

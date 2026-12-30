@@ -50,6 +50,7 @@ data class GalleryPage(
 data class Candidate(
   val id: Long,
   val pages: Int,
+  val filtered: Boolean = false,
 )
 
 data class CandidatePage(
@@ -97,12 +98,14 @@ class NhentaiClient(
       .build<SearchKey, SearchResults>()
 
   private data class SearchKey(
+    val filters: IntakeFilters,
     val query: String,
     val sort: String,
   )
 
   private class SearchResults {
     val rows = linkedMapOf<Long, JsonNode>()
+    val filtered = hashSetOf<Long>()
     var sourcePage = 0
     var exhausted = false
   }
@@ -120,14 +123,16 @@ class NhentaiClient(
     page: Int,
     excluded: (List<Long>) -> Set<Long>,
     refresh: Boolean = false,
+    filters: IntakeFilters = IntakeFilters(),
   ): GalleryPage {
+    filters.validate()
     if (page < 1) throw IntakeException("查询页码无效")
-    val key = SearchKey(query, sort)
+    val key = SearchKey(filters, query, sort)
     if (refresh) searches.invalidate(key)
     val search = searches.get(key) { SearchResults() }
     synchronized(search) {
       // Recheck local state even on a cache hit. Jobs can be added or cancelled between page views.
-      val skip = excluded(search.rows.keys.toList())
+      val skip = excluded(search.rows.keys.toList()) + search.filtered
       val matches =
         search.rows.keys
           .filterNot { it in skip }
@@ -138,7 +143,9 @@ class NhentaiClient(
         val source = lookup(query, sort, search.sourcePage + 1)
         val ids = source.rows.map { it.path("id").asLong() }.filterNot(search.rows::containsKey)
         val known = excluded(ids)
-        val hidden = known + precheckRows(source.rows.filterNot { it.path("id").asLong() in known })
+        val candidates = source.rows.filter { it.path("id").asLong() in ids }
+        search.filtered.addAll(filtered(candidates, filters))
+        val hidden = known + search.filtered + precheckRows(candidates.filterNot { it.path("id").asLong() in known || it.path("id").asLong() in search.filtered })
         source.rows.forEach { search.rows.putIfAbsent(it.path("id").asLong(), it) }
         matches.addAll(ids.filterNot { it in hidden })
         search.sourcePage++
@@ -183,16 +190,29 @@ class NhentaiClient(
     return galleries(possible).filter { g -> content.precheck(g) { cover(g.id, false).second } }.mapTo(hashSetOf()) { it.id }
   }
 
+  private fun filtered(
+    rows: List<JsonNode>,
+    filters: IntakeFilters,
+  ): Set<Long> {
+    if (filters == IntakeFilters()) return emptySet()
+    val candidates = if (filters.chineseOnly || filters.excludeTags.isNotBlank()) galleries(rows) else rows.map { gallery(it, emptyMap()) }
+    return candidates.filter(filters::rejected).mapTo(hashSetOf()) { it.id }
+  }
+
   fun candidates(
     query: String,
     sort: String,
     page: Int,
     excluded: (List<Long>) -> Set<Long> = { emptySet() },
+    filters: IntakeFilters = IntakeFilters(),
   ): CandidatePage {
+    filters.validate()
     val result = lookup(query, sort, page)
     val known = excluded(result.rows.map { it.path("id").asLong() })
-    precheckRows(result.rows.filterNot { it.path("id").asLong() in known })
-    return CandidatePage(result.rows.map { Candidate(it.path("id").asLong(), it.path("num_pages").asInt()) }, result.totalPages)
+    val remaining = result.rows.filterNot { it.path("id").asLong() in known }
+    val rejected = filtered(remaining, filters)
+    precheckRows(remaining.filterNot { it.path("id").asLong() in rejected })
+    return CandidatePage(result.rows.map { Candidate(it.path("id").asLong(), it.path("num_pages").asInt(), it.path("id").asLong() in rejected) }, result.totalPages)
   }
 
   private data class RawPage(

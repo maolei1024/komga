@@ -65,7 +65,7 @@ class NhentaiWorker(
     val work = queue.next(now, valid, valid && now >= config.nextDownloadAt) ?: return
     try {
       if (work.id == null) {
-        queue.append(work, client.candidates(work.query, work.sort, work.page + 1, queue::excluded))
+        queue.append(work, client.candidates(work.query, work.sort, work.page + 1, queue::excluded, work.filters))
       } else {
         val library = settings.library(work.library)
         verifyMount(work, library)
@@ -103,6 +103,7 @@ class NhentaiWorker(
     val gallery = client.gallery(id)
     if (!queue.active(work)) return
     if (!work.force && queue.known(id)) return queue.finish(work, reason = "KNOWN")
+    if (work.filters.rejected(gallery)) return queue.finish(work, reason = "FILTER")
     if (!work.force && content.precheck(gallery) { client.cover(id, false).second }) return queue.finish(work, reason = "METADATA")
     if (Files.getFileStore(library.path).usableSpace <= NhentaiClient.RESERVE) throw IntakeException("书库空间不足")
     Files.createDirectories(staging)
@@ -114,19 +115,24 @@ class NhentaiWorker(
     Files.deleteIfExists(output)
     try {
       Files.createFile(input)
+      if (!queue.startDownload(work)) return
       client.download(id, input)
       if (!queue.active(work)) return
       Files.createFile(output)
+      queue.stage(work, "PACKING")
       archive.prepare(input, output, gallery)
       val checksum = hasher.computeHash(output)
       verifyMount(work, library)
+      queue.stage(work, "FINGERPRINT")
       val fp =
         runCatching { content.inspect(output, gallery, checksum) }.getOrElse {
           logger.warn { "Cannot fingerprint staged CBZ, scheduling library verification: " + it.javaClass.simpleName }
           null
         }
       if (!queue.active(work)) return
+      queue.stage(work, "DEDUP")
       if (!work.force && fp != null && content.suppress(gallery, fp)) return queue.finish(work, reason = "CONTENT")
+      queue.stage(work, "PUBLISHING")
       val destination = archive.destination(library, gallery)
       val file = destination.path
       if (Files.getFileStore(library.path).usableSpace < Files.size(output) + NhentaiClient.RESERVE) throw IntakeException("书库空间不足")
@@ -180,7 +186,7 @@ class NhentaiWorker(
       val book = lifecycle.registerPublishedBook(library, file, work.pages, checkNotNull(work.checksum), publish)
       if (fp != null) content.index(book, fp, work.checksum)
       content.keepOnIntake(book.id, checkNotNull(work.id), work.force)
-      queue.finish(work, book.id)
+      queue.finish(work, book.id, bytes = book.fileSize)
     }
   }
 }

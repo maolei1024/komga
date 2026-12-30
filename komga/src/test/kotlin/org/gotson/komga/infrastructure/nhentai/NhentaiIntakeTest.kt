@@ -784,6 +784,49 @@ class NhentaiIntakeTest(
     assertThat(requests.count { it.endsWith("/test/a.png") }).isEqualTo(2)
   }
 
+  @Test
+  fun `search filters are isolated from the unfiltered cache and match automatic paging`() {
+    settings.update("", "test-only", 35, false)
+    val client =
+      NhentaiClient(
+        WebClient.builder().exchangeFunction { req ->
+          val body =
+            when (req.url().path) {
+              "/api/v2/search" ->
+                """{"result":[{"id":91,"num_pages":17,"num_favorites":999,"tag_ids":[1]},
+          {"id":92,"num_pages":20,"num_favorites":100,"tag_ids":[1,2]},
+          {"id":93,"num_pages":20,"num_favorites":107,"tag_ids":[1]},
+          {"id":94,"num_pages":26,"num_favorites":40,"tag_ids":[1]},{"id":95,"num_pages":25,"num_favorites":500,"tag_ids":[]}],"num_pages":1}"""
+              "/api/v2/tags/ids" -> """[{"id":1,"type":"language","name":"chinese"},{"id":2,"type":"tag","name":"bird"}]"""
+              else -> error("unexpected request")
+            }
+          Mono.just(
+            ClientResponse
+              .create(HttpStatus.OK)
+              .header("Content-Type", "application/json")
+              .body(body)
+              .build(),
+          )
+        },
+        settings,
+        dictionary,
+        content,
+      )
+    val filters = IntakeFilters(18, 30, 100, true, "other，bird")
+    val page = client.search("test", "date", 1, queue::excluded, filters = filters)
+    assertThat(page.results.map { it.id }).containsExactly(93)
+    assertThat(page.skipped).isEqualTo(4)
+    assertThat(client.search("test", "date", 1, queue::excluded).results).hasSize(5)
+    assertThat(
+      client
+        .candidates("test", "date", 1, queue::excluded, filters)
+        .results
+        .filterNot { it.filtered }
+        .map { it.id },
+    ).containsExactly(93)
+    assertThatThrownBy { client.search("test", "date", 1, queue::excluded, filters = IntakeFilters(20, 10)) }.isInstanceOf(IntakeException::class.java)
+  }
+
   private fun next() = queue.next(Long.MAX_VALUE, true, true)!!
 
   private fun indexed(
@@ -936,6 +979,193 @@ class NhentaiIntakeTest(
     } finally {
       db.execute("DELETE FROM CONTENT_ACTION WHERE ID=?", id)
     }
+  }
+
+  @Test
+  @Transactional
+  fun `refill counts only net visible ready additions and stops reserving at the goal`() {
+    val library = Library("refill", root.toUri().toURL())
+    val owner = KomgaUser("refill@example.org", "", roles = setOf(UserRoles.ADMIN))
+    libraries.insert(library)
+    users.insert(owner)
+    settings.update(library.id, "test-only", 35, false)
+    indexed(library, "present", 880000, 6)
+    queue.remember(91000)
+    val batch = queue.create(library.id, "disk", "refill", "date", emptyList(), owner = owner.id, goal = 2)
+
+    fun status() = queue.list(batch).single()
+    queue.pause(batch, true)
+    assertThat(queue.next(Long.MAX_VALUE, true, true)).isNull()
+    assertThat(status().paused).isTrue()
+    queue.pause(batch, false)
+    val page = next()
+    assertThat(page.id).isNull()
+    queue.append(page, CandidatePage((91000L..91003L).map { Candidate(it, 10) }, 2))
+    assertThat(queue.excluded(listOf(91001, 91002, 91003))).containsExactly(91001)
+    queue.finish(next(), reason = "CONTENT")
+    queue.failed(next(), IntakeException("broken"))
+
+    fun publish(
+      id: Long,
+      name: String,
+      seed: Int,
+      pages: Int,
+    ): Book {
+      val work = next()
+      assertThat(work.id).isEqualTo(id)
+      val book = indexed(library, name, seed, pages)
+      assertThat(queue.startDownload(work)).isTrue()
+      val gallery = Gallery(id, name, name, pages, 0, emptyList(), 0, "", 0)
+      assertThat(queue.prepared(work, gallery, name, book.fileHash)).isTrue()
+      queue.published(work)
+      queue.finish(work, book.id, bytes = book.fileSize)
+      return book
+    }
+    publish(91003, "upgrade", 880000, 9)
+    val second = next()
+    assertThat(second.id).isNull()
+    assertThat(status().added).isZero()
+    assertThat(queue.books(batch).last().outcome).isEqualTo("UPGRADE")
+    queue.append(second, CandidatePage((91004L..91007L).map { Candidate(it, 10) }, 2))
+    val small = publish(91004, "new", 881000, 6)
+    db.execute("UPDATE CONTENT_BOOK_LINK SET STATE='PENDING' WHERE BOOK_ID=?", small.id)
+    assertThat(queue.next(Long.MAX_VALUE, true, true)).isNull()
+    assertThat(status().phase).isEqualTo("VERIFYING")
+    db.execute("UPDATE CONTENT_BOOK_LINK SET STATE='READY' WHERE BOOK_ID=?", small.id)
+    val winner = publish(91005, "longer", 881000, 10)
+    assertThat(status().added).isEqualTo(1)
+    val last = publish(91006, "last", 882000, 7)
+    assertThat(status().added).isEqualTo(1)
+    assertThat(queue.next(Long.MAX_VALUE, true, true)).isNull()
+    val done = status()
+    assertThat(done.state).isEqualTo("COMPLETED")
+    assertThat(done.endReason).isEqualTo("GOAL")
+    assertThat(done.added).isEqualTo(2)
+    assertThat(done.done).isEqualTo(4)
+    assertThat(done.addedBytes).isEqualTo(winner.fileSize + last.fileSize)
+    assertThat(done.bytes).isGreaterThan(done.addedBytes)
+    mvc.get("/api/v1/nhentai/overview") { with(user(KomgaPrincipal(owner))) }.andExpect {
+      jsonPath("$.total") { value(5) }
+      jsonPath("$.unread") { value(3) }
+      jsonPath("$.today") { value(3) }
+      jsonPath("$.cleanBytes") { value(0) }
+    }
+    assertThat(done.failed).isEqualTo(1)
+    assertThat(done.skipCounts).containsEntry("HISTORY", 1).containsEntry("CONTENT", 1)
+    assertThat(queue.excluded(listOf(91007))).isEmpty()
+  }
+
+  @Test
+  fun `refill exhausts filtered pages and stops at download limit without scheduling more`() {
+    val batch = queue.create("L", "disk", "q", "date", emptyList(), owner = "u", goal = 1, maxDownloads = 1)
+    queue.append(next(), CandidatePage(listOf(Candidate(201, 8, true)), 2))
+    val more = next()
+    assertThat(more.page).isEqualTo(1)
+    queue.append(more, CandidatePage(listOf(Candidate(202, 11), Candidate(203, 30)), 2))
+    val download = next()
+    assertThat(queue.startDownload(download)).isTrue()
+    queue.finish(download, reason = "CONTENT")
+    val done = queue.list(batch).single()
+    assertThat(done.added).isZero()
+    assertThat(done.endReason).isEqualTo("LIMIT")
+    assertThat(queue.next(Long.MAX_VALUE, true, true)).isNull()
+    val empty = queue.create("L", "disk", "z", "date", emptyList(), owner = "u", goal = 25)
+    queue.append(next(), CandidatePage(emptyList(), 0))
+    assertThat(queue.list(empty).single().endReason).isEqualTo("EXHAUSTED")
+    val selected = queue.create("L", "disk", "z", "date", listOf(401, 402))
+    queue.failed(next(), IntakeException("bad"))
+    queue.failed(next(), IntakeException("bad"))
+    queue.retry(selected, 402L)
+    val single = next()
+    assertThat(single.id).isEqualTo(402)
+    queue.finish(single, reason = "KNOWN")
+    assertThat(queue.next(Long.MAX_VALUE, true, true)).isNull()
+    assertThat(queue.list(selected).single().failed).isEqualTo(1)
+  }
+
+  @Test
+  @Transactional
+  fun `saved plans snapshot search filters and do not download on save`() {
+    val library = Library("plans", root.toUri().toURL())
+    libraries.insert(library)
+    val owner = KomgaUser("plans@example.org", "", roles = setOf(UserRoles.ADMIN))
+    users.insert(owner)
+    val primary = KomgaPrincipal(owner)
+    settings.update(library.id, "test-only", 35, false)
+    val response =
+      mvc
+        .post("/api/v1/nhentai/plans") {
+          with(user(primary))
+          contentType = org.springframework.http.MediaType.APPLICATION_JSON
+          content = """{"name":"recent","query":"q","goal":21,"filters":{"minPages":12,"chineseOnly":true,"excludeTags":"bird"}}"""
+        }.andExpect { status { isOk() } }
+        .andReturn()
+        .response
+    val plan = mapper.readTree(response.contentAsByteArray).path("id").asText()
+    assertThat(queue.hasWork()).isFalse()
+    mvc.post("/api/v1/nhentai/plans/$plan/run") { with(user(primary)) }.andExpect { status { isOk() } }
+    mvc.get("/api/v1/nhentai/plans") { with(user(primary)) }.andExpect {
+      jsonPath("$[0].name") { value("recent") }
+      jsonPath("$[0].lastRun") { isNumber() }
+    }
+    val batch = queue.list().single()
+    assertThat(batch.goal).isEqualTo(21)
+    assertThat(batch.allPages).isFalse()
+    val work = next()
+    assertThat(work.filters.minPages).isEqualTo(12)
+    assertThat(work.filters.chineseOnly).isTrue()
+    assertThat(work.filters.excludeTags).isEqualTo("bird")
+    val gallery = Gallery(1, "a", "a", 12, 20, listOf(IntakeTag("language", "chinese", "中文")), 0, "", 0)
+    assertThat(work.filters.rejected(gallery)).isFalse()
+    assertThat(work.filters.rejected(gallery.copy(tags = gallery.tags + IntakeTag("tag", "bird", "鸟")))).isTrue()
+    mvc.get("/api/v1/nhentai/overview") { with(user(primary)) }.andExpect { status { isOk() } }
+    mvc
+      .post("/api/v1/nhentai/batches") {
+        with(user(primary))
+        contentType = org.springframework.http.MediaType.APPLICATION_JSON
+        content = """{"query":"q","goal":2,"allPages":true}"""
+      }.andExpect { status { isBadRequest() } }
+  }
+
+  @Test
+  fun `manual retry of a capped refill cannot extend the original run or reserve the next candidate`() {
+    val batch = queue.create("L", "disk", "refill", "date", emptyList(), owner = "u", goal = 1, maxDownloads = 1)
+    queue.append(next(), CandidatePage(listOf(Candidate(205, 9), Candidate(206, 12)), 3))
+    val download = next()
+    queue.pause(batch, true)
+    assertThat(queue.startDownload(download)).isFalse()
+    assertThat(queue.next(Long.MAX_VALUE, true, true)).isNull()
+    queue.pause(batch, false)
+    val resumed = next()
+    assertThat(resumed.id).isEqualTo(205L)
+    assertThat(queue.startDownload(resumed)).isTrue()
+    queue.failed(resumed, IntakeException("temporary", 503))
+    val done = queue.list(batch).single()
+    assertThat(done.endReason).isEqualTo("LIMIT")
+    assertThat(done.failed).isEqualTo(1)
+    assertThat(done.skipCounts).containsEntry("LIMIT", 1)
+    queue.retry(batch, 205)
+    val retry = next()
+    assertThat(retry.batch).isNotEqualTo(batch)
+    assertThat(retry.id).isEqualTo(205L)
+    assertThat(queue.list(batch).single()).isEqualTo(done)
+    assertThat(queue.startDownload(retry)).isTrue()
+    queue.finish(retry, reason = "CONTENT")
+    assertThat(queue.hasWork()).isFalse()
+  }
+
+  @Test
+  fun `pausing a scan at the last page does not strand a confirmed full selection`() {
+    val batch = queue.create("L", "disk", "full", "date", emptyList())
+    val scan = next()
+    queue.pause(batch, true)
+    queue.append(scan, CandidatePage(listOf(Candidate(303, 2)), 1))
+    assertThat(queue.list(batch).single().paused).isFalse()
+    queue.confirm(batch)
+    assertThat(next().id).isEqualTo(303L)
+    queue.cancel(batch)
+    assertThat(queue.list(batch).single().skipCounts).containsEntry("CANCELLED", 1)
+    assertThat(queue.hasWork()).isFalse()
   }
 
   private fun cbz(vararg names: String): ByteArray {

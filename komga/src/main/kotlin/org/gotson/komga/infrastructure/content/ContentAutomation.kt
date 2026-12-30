@@ -158,7 +158,8 @@ class ContentAutomation(
   private fun busy() =
     db.fetchOne(
       """SELECT 1 FROM CONTENT_JOB WHERE STATE='RUNNING'
-     UNION ALL SELECT 1 FROM NHENTAI_ITEM WHERE STATE IN ('WORKING','PUBLISHED') LIMIT 1""",
+     UNION ALL SELECT 1 FROM NHENTAI_ITEM WHERE STATE IN ('WORKING','PUBLISHED')
+     UNION ALL SELECT 1 FROM NHENTAI_ITEM WHERE OUTCOME='VERIFYING' LIMIT 1""",
     ) != null
 
   // Called on the content worker, serialized with indexing and explicit read cleanup.

@@ -50,7 +50,7 @@ export interface Relation {
 
 export const skipLabel = (reason: string): string => ({
   HISTORY: '来源历史', QUEUED: '任务已存在', CONTENT: '正文重复', METADATA: '下载前相似',
-  KNOWN: '已处理', CANCELLED: '取消',
+  KNOWN: '已处理', CANCELLED: '已取消', FILTER: '条件不符', LIMIT: '达到上限未下载', GOAL: '达标未下载',
 } as Record<string, string>)[reason] || reason
 
 export function cleanupItems(selected: Edition[]) {
