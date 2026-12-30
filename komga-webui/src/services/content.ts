@@ -9,7 +9,7 @@ export interface Edition {
   bytes: number
   hash?: string
   bookId?: string
-  completedAt?: string
+  completedAt?: Date | string | null
   sources?: string
   status: string
   preference?: string

@@ -121,6 +121,7 @@
 
 <script lang="ts">
 import Vue from 'vue'
+import {format, isValid, parseISO} from 'date-fns'
 import {bookThumbnailUrl} from '@/functions/urls'
 import {cleanupItems, Edition, formatSize, Job, Relation, Skip, skipLabel, worksApi} from '@/services/content'
 import {intakeApi} from '@/services/nhentai'
@@ -156,7 +157,10 @@ export default Vue.extend({
     bookThumbnailUrl, formatSize, skipLabel,
     same(a: Edition, b: Edition) { return a?.bookId === b?.bookId && a?.hash === b?.hash },
     selectPage() { this.selected.push(...this.rows.filter(row => !this.selected.some(s => this.same(s, row)))) },
-    date(value: string) { return value.slice(0, 10) },
+    date(value: Date | string) {
+      const completed = typeof value === 'string' ? parseISO(value) : value
+      return isValid(completed) ? format(completed, 'yyyy-MM-dd') : '日期未知'
+    },
     author(row: Edition) { return (JSON.parse(row.authors) as string[]).join('、') || '未知作者' },
     status(row: Edition) {
       if (!row.bookId) return '不在库'

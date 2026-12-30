@@ -60,6 +60,7 @@ import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.get
 import org.springframework.test.web.servlet.post
 import org.springframework.test.web.servlet.put
+import org.springframework.transaction.annotation.Transactional
 import org.springframework.web.reactive.function.client.ClientResponse
 import org.springframework.web.reactive.function.client.WebClient
 import reactor.core.publisher.Flux
@@ -353,6 +354,46 @@ class NhentaiIntakeTest(
     val skipped = create()
     assertThat(queue.list(skipped).single().skipped).isEqualTo(1)
     assertThat(downloads).isEqualTo(2)
+  }
+
+  @Test
+  @Transactional
+  fun `work archive lists and details return UTC completion dates and 64 bit sizes in numeric order`() {
+    val library = Library("archive", root.toUri().toURL())
+    libraries.insert(library)
+    val owner = KomgaUser("archive-list@example.org", "", roles = setOf(UserRoles.ADMIN))
+    users.insert(owner)
+    val primary = KomgaPrincipal(owner)
+    val sizes = listOf(900L, 3_567_890_123L)
+    val workIds =
+      sizes.mapIndexed { i, bytes ->
+        val file = Files.createDirectories(root.resolve("works$i")).resolve("archive.cbz")
+        Files.write(file, cbz("page$i.png"))
+        val book = lifecycle.registerPublishedBook(library, file, 1, hasher.computeHash(file)) {}
+        bookLifecycle.analyzeAndPersist(book)
+        content.index(book)
+        bookLifecycle.markReadProgressCompleted(book.id, owner)
+        // Model indexed multi-GiB files without allocating them. Updating FILE_SIZE invalidates the link.
+        db.execute("UPDATE BOOK SET FILE_SIZE=? WHERE ID=?", bytes, book.id)
+        db.execute("UPDATE CONTENT_BOOK_LINK SET STATE='READY' WHERE BOOK_ID=?", book.id)
+        val edition = content.edition(book.id)!!
+        db.execute("UPDATE CONTENT_EDITION SET TITLE='archive-size-test' WHERE ID=?", edition)
+        db.fetchOne("SELECT WORK_ID FROM CONTENT_EDITION WHERE ID=?", edition)!!.get(0, String::class.java)
+      }
+    db.execute("UPDATE CONTENT_USER_STATE SET COMPLETED_AT='2026-12-27 21:20:21.264' WHERE USER_ID=?", owner.id)
+    for (endpoint in listOf("/api/v1/works", "/api/v1/works/cleanup")) {
+      mvc.get("$endpoint?sort=size&query=archive-size-test") { with(user(primary)) }.andExpect {
+        status { isOk() }
+        jsonPath("$.total") { value(2) }
+        jsonPath("$.bytes") { value(sizes.sum()) }
+        jsonPath("$.items[0].bytes") { value(sizes.last()) }
+        jsonPath("$.items[0].completedAt") { value("2026-12-27T21:20:21.264Z") }
+      }
+    }
+    mvc.get("/api/v1/works/${workIds.last()}") { with(user(primary)) }.andExpect {
+      status { isOk() }
+      jsonPath("$.versions[0].completedAt") { value("2026-12-27T21:20:21.264Z") }
+    }
   }
 
   @Test

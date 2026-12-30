@@ -6,6 +6,7 @@ import org.gotson.komga.infrastructure.content.ContentJournal
 import org.gotson.komga.infrastructure.content.ContentMemory
 import org.gotson.komga.infrastructure.content.longValue
 import org.gotson.komga.infrastructure.content.num
+import org.gotson.komga.infrastructure.content.withLongs
 import org.gotson.komga.infrastructure.security.KomgaPrincipal
 import org.jooq.DSLContext
 import org.springframework.http.HttpStatus
@@ -64,9 +65,9 @@ class WorkController(
         .endsWith("/cleanup")
     val order =
       when (sort) {
-        "size" -> "bytes DESC"
-        "oldest" -> "completedAt ASC"
-        else -> "completedAt DESC"
+        "size" -> "coalesce(b.FILE_SIZE,0) DESC"
+        "oldest" -> "u.COMPLETED_AT ASC"
+        else -> "u.COMPLETED_AT DESC"
       }
     val from =
       """ FROM CONTENT_EDITION e JOIN CONTENT_WORK w ON w.ID=e.WORK_ID
@@ -77,14 +78,14 @@ class WorkController(
          OR EXISTS(SELECT 1 FROM CONTENT_SOURCE s WHERE s.EDITION_ID=e.ID AND s.GALLERY_ID=?)) """ +
         if (cleanup) " AND b.ID IS NOT NULL AND u.COMPLETED_AT IS NOT NULL AND p.COMPLETED=1 AND l.STATE='READY' AND e.SCHEMA_VERSION=1 " else ""
     val columns = """SELECT w.ID AS workId,e.ID AS editionId,b.ID AS bookId,coalesce(nullif(m.TITLE,''),e.TITLE) AS title,
-      e.AUTHORS AS authors,e.PAGE_COUNT AS pages,coalesce(b.FILE_SIZE,0) AS bytes,e.ARCHIVE_HASH AS hash,
-      u.COMPLETED_AT AS completedAt,u.PREFERENCE AS preference,coalesce(l.STATE,'ARCHIVED') AS status,
+      e.AUTHORS AS authors,e.PAGE_COUNT AS pages,CAST(coalesce(b.FILE_SIZE,0) AS TEXT) AS bytes,e.ARCHIVE_HASH AS hash,
+      strftime('%Y-%m-%dT%H:%M:%fZ',u.COMPLETED_AT) AS completedAt,u.PREFERENCE AS preference,coalesce(l.STATE,'ARCHIVED') AS status,
       (SELECT group_concat(GALLERY_ID) FROM CONTENT_SOURCE s WHERE s.EDITION_ID=e.ID) AS sources """
     val args = arrayOf<Any>(principal.user.id, query, query, query, query.toLongOrNull() ?: -1L)
     val limit = size.coerceIn(1, 100)
-    val total = db.fetchOne("SELECT count(*) AS N,coalesce(sum(b.FILE_SIZE),0) AS BYTES" + from, *args)!!
+    val total = db.fetchOne("SELECT count(*) AS N,CAST(coalesce(sum(b.FILE_SIZE),0) AS TEXT) AS BYTES" + from, *args)!!
     val data = db.fetch(columns + from + " ORDER BY " + order + ",e.CREATED_AT DESC,e.ID LIMIT ? OFFSET ?", *args, limit, page.coerceAtLeast(0).toLong() * limit)
-    return mapOf("items" to data.intoMaps(), "total" to total.num("N"), "bytes" to total.longValue("BYTES"))
+    return mapOf("items" to data.map { it.withLongs("bytes") }, "total" to total.num("N"), "bytes" to total.longValue("BYTES"))
   }
 
   @GetMapping("{id}")
@@ -94,7 +95,7 @@ class WorkController(
   ): Map<String, Any> {
     val versions =
       db.fetch(
-        """SELECT e.ID AS editionId,e.TITLE AS title,e.PAGE_COUNT AS pages,b.ID AS bookId,u.COMPLETED_AT AS completedAt,
+        """SELECT e.ID AS editionId,e.TITLE AS title,e.PAGE_COUNT AS pages,b.ID AS bookId,strftime('%Y-%m-%dT%H:%M:%fZ',u.COMPLETED_AT) AS completedAt,
       (SELECT group_concat(GALLERY_ID) FROM CONTENT_SOURCE s WHERE s.EDITION_ID=e.ID) AS sources
       FROM CONTENT_EDITION e LEFT JOIN CONTENT_BOOK_LINK l ON l.EDITION_ID=e.ID LEFT JOIN BOOK b ON b.ID=l.BOOK_ID AND b.DELETED_DATE IS NULL
       LEFT JOIN CONTENT_USER_STATE u ON u.USER_ID=? AND u.WORK_ID=e.WORK_ID WHERE e.WORK_ID=?""",
