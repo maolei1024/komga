@@ -49,7 +49,7 @@ class MetadataEnrichmentTagIndex(
   }
 
   @Synchronized
-  private fun index(): Map<String, IndexedTag> {
+  internal fun index(): Map<String, IndexedTag> {
     cache?.let { return it }
     val mutable = linkedMapOf<String, MutableIndexedTag>()
     stateRepository.findAllByProcessor(MetadataEnrichmentProcessor.METADATA).forEach { state ->
@@ -72,7 +72,7 @@ class MetadataEnrichmentTagIndex(
     val bookIds: MutableSet<String> = linkedSetOf(),
   )
 
-  private data class IndexedTag(
+  internal data class IndexedTag(
     val type: String,
     val value: String,
     val bookIds: Set<String>,

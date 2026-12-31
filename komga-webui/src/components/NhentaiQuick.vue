@@ -1,17 +1,17 @@
 <template>
   <div>
     <v-card outlined class="pa-4 pa-sm-6">
-      <form @submit.prevent="start">
+      <form @submit.prevent>
         <div class="d-flex align-center mb-4">
           <h2 class="text-subtitle-1 font-weight-bold">{{ plan.id ? '编辑方案 · ' + plan.name : '按新增数量补书' }}</h2>
           <v-spacer/>
           <v-btn v-if="plan.id" small text @click="reset()">退出编辑</v-btn>
         </div>
         <div class="query-row">
-          <v-text-field v-model="plan.query" dense outlined clearable hide-details label="搜索条件" placeholder="关键词、作者、作品 ID 或链接" maxlength="500"/>
+          <nhentai-query-input ref="terms" :value="plan.query" label="搜索条件" :labels="labels" @input="updateQuery"/>
           <v-select v-model="plan.sort" dense outlined hide-details label="排序" :items="sorts"/>
         </div>
-        <nhentai-filters v-model="plan.filters" class="mt-4"/>
+        <nhentai-filters ref="filters" v-model="plan.filters" class="mt-4" :labels="labels" :chinese="hasChinese(plan.query)" @chinese="setChinese"/>
         <v-divider class="my-5"/>
         <div class="amount">
           <span class="text-body-2 font-weight-medium">新增可推荐</span>
@@ -26,9 +26,9 @@
         <p v-if="!validAmount" class="text-caption error--text mt-2 mb-0">目标为 1 至 10,000 本。下载次数上限请留空或填写不小于目标的整数，最多 100,000 次。</p>
         <p class="text-body-2 muted mt-4 mb-5">去重和入库分析后才计数。跳过、失败和替换已有版本都不占名额，未达标会继续翻页，直到候选用完或达到下载次数上限。</p>
         <div class="d-flex flex-wrap align-center actions">
-          <v-btn type="submit" color="primary" depressed :disabled="!canSubmit || !configured"><v-icon left small>mdi-play</v-icon>开始补书</v-btn>
-          <v-btn outlined :disabled="!canSubmit || !hasLibrary" @click="openSave">{{ plan.id ? '保存修改' : '保存为方案' }}</v-btn>
-          <v-btn text color="primary" :disabled="!canSearch" @click="preview">预览候选并手选<v-icon small right>mdi-arrow-right</v-icon></v-btn>
+          <v-btn type="button" color="primary" depressed :disabled="!canSubmit || !configured" @click="prepare(start)"><v-icon left small>mdi-play</v-icon>开始补书</v-btn>
+          <v-btn outlined :disabled="!canSubmit || !hasLibrary" @click="prepare(openSave)">{{ plan.id ? '保存修改' : '保存为方案' }}</v-btn>
+          <v-btn text color="primary" :disabled="!canSearch" @click="prepare(preview)">预览候选并手选<v-icon small right>mdi-arrow-right</v-icon></v-btn>
         </div>
       </form>
     </v-card>
@@ -43,7 +43,7 @@
           <v-btn small icon aria-label="编辑方案" @click="edit(item)"><v-icon small>mdi-pencil-outline</v-icon></v-btn>
           <v-btn small icon aria-label="删除方案" @click="removing = item"><v-icon small>mdi-delete-outline</v-icon></v-btn>
         </div>
-        <div class="text-body-2 mt-2">{{ item.query }}</div>
+        <div class="text-body-2 mt-2" :title="item.query">{{ labels.describe(item.query) }}</div>
         <div class="text-caption muted mt-1 mb-4">{{ conditions(item) }}</div>
         <div class="d-flex flex-wrap align-center mt-auto actions">
           <div class="text-caption muted mr-auto">{{ item.lastRun ? '上次 ' + time(item.lastRun) + ' · 新增 ' + item.lastAdded + ' 本' : '尚未运行' }}</div>
@@ -57,7 +57,7 @@
         <v-card-title>{{ plan.id ? '保存修改' : '保存为方案' }}</v-card-title>
         <v-card-text>
           <v-text-field v-model="name" maxlength="64" label="方案名称" outlined dense hide-details @keydown.enter.prevent="save"/>
-          <div class="text-body-2 mt-3">{{ effectiveQuery }} · {{ conditions(plan) }} · 新增 {{ plan.goal }} 本</div>
+          <div class="text-body-2 mt-3">{{ labels.describe(effectiveQuery) }} · {{ conditions(plan) }} · 新增 {{ plan.goal }} 本</div>
         </v-card-text>
         <v-card-actions><v-spacer/><v-btn text @click="naming = false">取消</v-btn>
           <v-btn depressed color="primary" :disabled="!name || !name.trim() || busy" @click="save">保存</v-btn>
@@ -79,17 +79,20 @@
 import Vue, {PropType} from 'vue'
 import {IntakePlan, newPlan, validFilters} from '@/services/nhentai'
 import NhentaiFilters from '@/components/NhentaiFilters.vue'
+import NhentaiQueryInput from '@/components/NhentaiQueryInput.vue'
+import {effectiveQuery, hasChinese, SearchEditor, syncChinese, TagLabels, TermEditor} from '@/services/nhentai-query'
 
 export default Vue.extend({
   name: 'NhentaiQuick',
-  components: {NhentaiFilters},
+  components: {NhentaiFilters, NhentaiQueryInput},
   props: {
+    labels: {type: Object as PropType<TagLabels>, default: () => new TagLabels()},
     plans: {type: Array as PropType<IntakePlan[]>, required: true},
     configured: Boolean, hasLibrary: Boolean, loading: Boolean, busy: Boolean, sorts: Array,
   },
   data: () => ({plan: newPlan(), naming: false, name: '', removing: null as IntakePlan | null}),
   computed: {
-    effectiveQuery(): string { return this.plan.query?.trim() || (this.plan.filters.chineseOnly ? 'language:chinese' : '') },
+    effectiveQuery(): string { return effectiveQuery(this.plan.query, this.plan.filters.chineseOnly) },
     canSearch(): boolean { return !this.busy && !!this.effectiveQuery && validFilters(this.plan.filters) },
     validAmount(): boolean {
       const {goal, maxDownloads} = this.plan
@@ -99,10 +102,24 @@ export default Vue.extend({
     canSubmit(): boolean { return this.canSearch && this.validAmount },
   },
   methods: {
+    hasChinese,
+    updateQuery(value: string) {
+      this.plan.filters.chineseOnly = syncChinese(this.plan.query, value, this.plan.filters.chineseOnly)
+      this.plan.query = value
+    },
+    setChinese(on: boolean) {
+      (this.$refs.terms as SearchEditor).setChinese(on)
+      this.plan.filters.chineseOnly = on
+    },
+    async prepare(action: () => void) {
+      if (!await (this.$refs.terms as TermEditor).commit() || !await (this.$refs.filters as TermEditor).commit()) return
+      await this.$nextTick()
+      if (this.canSearch) action()
+    },
     time(at: number): string { return new Date(at).toLocaleString() },
-    conditions({sort, filters: f, maxDownloads}: IntakePlan): string {
-      return [sort === 'date' ? '最新' : '热门', f.chineseOnly && '中文', f.minPages && '至少 ' + f.minPages + ' 页',
-        f.maxPages && '至多 ' + f.maxPages + ' 页', f.minFavorites && '收藏 ≥ ' + f.minFavorites, f.excludeTags && '排除 ' + f.excludeTags,
+    conditions({query, sort, filters: f, maxDownloads}: IntakePlan): string {
+      return [sort === 'date' ? '最新' : '热门', f.chineseOnly && !hasChinese(query) && '中文', f.minPages && '至少 ' + f.minPages + ' 页',
+        f.maxPages && '至多 ' + f.maxPages + ' 页', f.minFavorites && '收藏 ≥ ' + f.minFavorites, f.excludeTags && '排除 ' + this.labels.describe(f.excludeTags, true),
         maxDownloads && '最多下载 ' + maxDownloads + ' 次'].filter(Boolean).join(' · ')
     },
     edit(item: IntakePlan) {
@@ -113,7 +130,7 @@ export default Vue.extend({
       if (!deletedId || this.plan.id === deletedId) this.plan = newPlan()
     },
     openSave() {
-      this.name = this.plan.name || this.effectiveQuery.slice(0, 64)
+      this.name = this.plan.name || this.labels.describe(this.effectiveQuery).slice(0, 64)
       this.naming = true
     },
     save() {
@@ -138,7 +155,7 @@ export default Vue.extend({
 </script>
 
 <style scoped>
-.query-row { display: grid; grid-template-columns: minmax(0,1fr) 120px; gap: 12px; }
+.query-row { display: grid; align-items: start; grid-template-columns: minmax(0,1fr) 120px; gap: 12px; }
 .amount { display: grid; align-items: center; grid-template-columns: auto minmax(232px, 360px) minmax(118px,140px) minmax(150px,200px); justify-content: start; gap: 14px; }
 .choices { display: flex; gap: 6px; }
 .choices .v-btn { flex: 1; min-width: 46px; padding: 0 10px; }
@@ -150,7 +167,7 @@ export default Vue.extend({
   .amount > span, .choices { grid-column: 1 / -1; }
 }
 @media (max-width: 600px) {
-  .query-row { grid-template-columns: minmax(0,1fr) 90px; }
+  .query-row { grid-template-columns: minmax(0,1fr); gap: 14px; }
   .amount { grid-template-columns: minmax(0,1fr) minmax(0,1.3fr); gap: 12px 8px; }
 }
 </style>

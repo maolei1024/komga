@@ -419,7 +419,7 @@ class NhentaiClient(
     private const val SOURCE_PAGES_PER_REQUEST = 4
     const val MAX_ARCHIVE = 2L * 1024 * 1024 * 1024
     const val RESERVE = 128L * 1024 * 1024
-    private val languages = mapOf("chinese" to "中文", "english" to "英语", "japanese" to "日语", "korean" to "韩语", "translated" to "翻译", "rewrite" to "改写")
+    internal val languages = mapOf("chinese" to "中文", "english" to "英语", "japanese" to "日语", "korean" to "韩语", "translated" to "翻译", "rewrite" to "改写")
     private val imageTypes = setOf("image/jpeg", "image/png", "image/gif", "image/webp", "image/avif")
 
     internal fun directId(query: String): Long? {

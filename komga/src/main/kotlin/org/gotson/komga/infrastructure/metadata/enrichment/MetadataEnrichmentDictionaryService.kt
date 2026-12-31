@@ -65,6 +65,10 @@ class MetadataEnrichmentDictionaryService(
     value: String,
   ): String? = translations[key(type, value)]
 
+  // Immutable snapshots, in lookup order. Later entries replace the same type and key.
+  @Synchronized
+  internal fun entries() = baseEntries to overrideEntries
+
   fun baseEntryCount(): Int = baseEntries.size
 
   fun overrides(): List<EhtagsDictionaryEntry> = overrideEntries.sortedWith(compareBy({ it.t }, { it.k.lowercase() }))

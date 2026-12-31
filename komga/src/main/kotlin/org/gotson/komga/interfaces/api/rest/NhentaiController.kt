@@ -9,6 +9,7 @@ import org.gotson.komga.infrastructure.nhentai.NhentaiInventory
 import org.gotson.komga.infrastructure.nhentai.NhentaiPlans
 import org.gotson.komga.infrastructure.nhentai.NhentaiQueue
 import org.gotson.komga.infrastructure.nhentai.NhentaiSettings
+import org.gotson.komga.infrastructure.nhentai.NhentaiSuggestions
 import org.gotson.komga.infrastructure.security.KomgaPrincipal
 import org.springframework.http.CacheControl
 import org.springframework.http.ResponseEntity
@@ -35,6 +36,7 @@ class NhentaiController(
   private val queue: NhentaiQueue,
   private val plans: NhentaiPlans,
   private val inventory: NhentaiInventory,
+  private val suggestions: NhentaiSuggestions,
 ) {
   class UpdateSettings(
     val libraryId: String,
@@ -78,6 +80,26 @@ class NhentaiController(
     @RequestParam(required = false) seriesId: String?,
   ) = queue.authors(bookId, seriesId).map { client.label("artist", it) }
 
+  @GetMapping("suggestions")
+  fun suggest(
+    @RequestParam(defaultValue = "") query: String,
+    @RequestParam(defaultValue = "") type: String,
+  ) = suggestions.search(query, type)
+
+  data class LabelRequest(
+    val type: String,
+    val raw: String,
+  )
+
+  @PostMapping("labels")
+  fun labels(
+    @RequestBody tags: List<LabelRequest>,
+  ) = tags
+    .also {
+      if (it.size > 200 || it.any { tag -> tag.type !in NhentaiSuggestions.types || tag.raw.isBlank() || tag.raw.length > 500 })
+        throw IntakeException("请检查标签类型和数量")
+    }.map { client.label(it.type, it.raw) }
+
   @GetMapping("search")
   fun search(
     @RequestParam query: String,
@@ -94,7 +116,10 @@ class NhentaiController(
   @GetMapping("overview")
   fun overview(
     @AuthenticationPrincipal principal: KomgaPrincipal,
-  ) = inventory.summary(principal.user.id, settings.read().libraryId)
+  ): Map<String, Any> {
+    suggestions.warmUp()
+    return inventory.summary(principal.user.id, settings.read().libraryId)
+  }
 
   @GetMapping("plans")
   fun plans(

@@ -32,26 +32,26 @@
     <div v-show="tab === 0" class="quick">
       <v-alert v-if="currentTask" color="primary" text dense>
         <div class="d-flex align-center flex-wrap actions">
-          <div class="mr-auto">{{ batchProgress(currentTask) }} · {{ currentTask.query }}</div>
+          <div class="mr-auto">{{ batchProgress(currentTask) }} · {{ labels.describe(currentTask.query) }}</div>
           <v-btn small text color="primary" @click="tab = 2">查看任务<v-icon small right>mdi-arrow-right</v-icon></v-btn>
         </div>
       </v-alert>
-      <nhentai-quick :key="settings.libraryId" ref="quick" :configured="configured" :has-library="!!libraryName" :busy="busy" :sorts="sorts" :plans="plans" :loading="loadingPlans"
+      <nhentai-quick :key="settings.libraryId" ref="quick" :labels="labels" :configured="configured" :has-library="!!libraryName" :busy="busy" :sorts="sorts" :plans="plans" :loading="loadingPlans"
                      @preview="previewPlan" @start="submit" @save="savePlan" @run="runPlan" @remove="removePlan"/>
     </div>
 
     <section v-show="tab === 1">
-      <form ref="searchBar" class="search-bar" @submit.prevent="search(1, true)">
-        <v-text-field v-model="query" dense outlined clearable hide-details placeholder="关键词、作品 ID 或链接" aria-label="搜索作品" maxlength="500"/>
-        <v-select v-model="sort" dense outlined hide-details aria-label="排序" :items="sorts" @change="search(1, true)"/>
-        <v-btn type="submit" color="primary" depressed height="40" :disabled="!canSearch" :loading="searching">
-          <v-icon left small>mdi-magnify</v-icon>搜索
+      <form ref="searchBar" class="search-bar" @submit.prevent="prepareSearch(false)">
+        <nhentai-query-input ref="terms" :value="query" label="搜索作品" :labels="labels" @input="updateQuery"/>
+        <v-select v-model="sort" dense outlined hide-details aria-label="排序" :items="sorts" @change="prepareSearch(false)"/>
+        <v-btn type="submit" aria-label="搜索" color="primary" depressed height="40" :disabled="!canSearch" :loading="searching">
+          <v-icon small class="mr-sm-2">mdi-magnify</v-icon><span class="d-none d-sm-inline">搜索</span>
         </v-btn>
       </form>
-      <nhentai-filters v-model="filters" class="mt-4"/>
+      <nhentai-filters ref="filters" v-model="filters" class="mt-4" :labels="labels" :chinese="hasChinese(query)" @chinese="setChinese"/>
       <div class="d-flex flex-wrap align-center actions mt-3">
         <span class="text-caption muted mr-auto">候选新作已过滤来源历史，下载后还会核对正文。</span>
-        <v-btn small text color="primary" :disabled="!canSearch || searching" @click="useSearch">用这些条件按量补书</v-btn>
+        <v-btn small text color="primary" :disabled="!canSearch || searching" @click="prepareSearch(true)">用这些条件按量补书</v-btn>
         <v-btn-toggle v-model="grid" mandatory dense color="primary">
           <v-btn small :value="true" aria-label="封面网格"><v-icon small>mdi-view-grid</v-icon></v-btn>
           <v-btn small :value="false" aria-label="详细列表"><v-icon small>mdi-view-list</v-icon></v-btn>
@@ -72,8 +72,8 @@
       <div v-if="!searched && !searching" class="empty">
         <v-icon size="44" class="mb-3">mdi-book-search-outline</v-icon>
         <div class="text-body-1 font-weight-medium">查找还没下载过的作品</div>
-        <p class="text-body-2 muted mt-2">支持站点原生查询，也可以在书籍详情页按作者搜索。</p>
-        <v-chip v-for="example in examples" :key="example" outlined small class="ma-1" @click="query = example">{{ example }}</v-chip>
+        <p class="text-body-2 muted mt-2">输入中文或英文联想标签，点选后可继续添加。支持原站语法、作品 ID 和链接。</p>
+        <v-chip v-for="example in examples" :key="example" outlined small class="ma-1" @click="updateQuery(example)">{{ labels.describe(example) }}</v-chip>
       </div>
       <template v-if="searched">
         <p v-if="dirtySearch" class="text-caption mt-3">当前结果和补书范围沿用上次搜索条件。点击搜索以更新。</p>
@@ -123,7 +123,7 @@
           <div class="flex-grow-1 task-title">
             <div class="font-weight-medium">
               <v-chip small label outlined class="mr-2" :color="active(batch) ? 'primary' : undefined">{{ batch.goal ? '按量补书' : batch.allPages ? '全量补书' : '下载所选' }}</v-chip>
-              {{ batch.query }}
+              {{ labels.describe(batch.query) }}
             </div>
             <div class="text-caption muted mt-1">{{ time(batch.createdAt) }} · {{ library(batch.libraryId) }} · {{ batch.sort === 'date' ? '最新' : '热门' }}</div>
           </div>
@@ -258,7 +258,9 @@ import {formatSize, Skip, skipLabel} from '@/services/content'
 import NhentaiGallery from '@/components/NhentaiGallery.vue'
 import NhentaiFilters from '@/components/NhentaiFilters.vue'
 import NhentaiQuick from '@/components/NhentaiQuick.vue'
-import {artistQuery, batchProgress, emptyFilters, Gallery, GalleryPage, hasFilters, intakeApi, IntakeBatch, IntakeBook,
+import NhentaiQueryInput from '@/components/NhentaiQueryInput.vue'
+import {append, effectiveQuery, hasChinese, join, parts, SearchEditor, syncChinese, TagLabels, TermEditor} from '@/services/nhentai-query'
+import {batchProgress, emptyFilters, Gallery, GalleryPage, hasFilters, intakeApi, IntakeBatch, IntakeBook,
   IntakeFilters, IntakeOverview, IntakePlan, IntakeSettings, IntakeTag, newPlan, validFilters} from '@/services/nhentai'
 import {LibraryDto} from '@/types/komga-libraries'
 
@@ -279,16 +281,16 @@ function waitForRetry(until: number, signal: AbortSignal) {
 
 export default Vue.extend({
   name: 'NhentaiIntake',
-  components: {NhentaiGallery, NhentaiFilters, NhentaiQuick},
+  components: {NhentaiGallery, NhentaiFilters, NhentaiQuick, NhentaiQueryInput},
   data: () => ({
     tab: 0, loaded: false, error: '', busy: false, polling: false, timer: 0, now: Date.now(), overviewRequest: 0, refreshRequest: 0,
     overview: null as IntakeOverview | null, overviewError: false, plans: [] as IntakePlan[], loadingPlans: false,
     filters: emptyFilters(), currentFilters: emptyFilters(), grid: true, searchScroll: 0, expanded: [] as string[],
     bookBatch: null as IntakeBatch | null, bookPage: 1,
     settings: defaults(), draft: defaults(), settingsOpen: false, apiKey: '', clearKey: false, settingsMessage: '', testPassed: false,
-    query: '', sort: 'popular', currentQuery: '', currentSort: '', page: 1, totalPages: null as number | null, skipped: 0, original: false,
+    labels: new TagLabels(), query: '', sort: 'popular', currentQuery: '', currentSort: '', page: 1, totalPages: null as number | null, skipped: 0, original: false,
     sorts: [{text: '热门', value: 'popular'}, {text: '最新', value: 'date'}],
-    examples: ['language:chinese pages:>20', 'artist:"作者名"', 'tag:"标签名"'],
+    examples: ['language:chinese pages:>20', 'tag:"glasses"', 'tag:"full color"'],
     searchRequest: null as AbortController | null, targetPage: 1, scanned: 0, retryAt: 0,
     searched: false, results: [] as Gallery[], selected: [] as number[],
     detail: null as Gallery | null, detailOpen: false, detailLoading: false, detailError: '',
@@ -305,7 +307,7 @@ export default Vue.extend({
     libraryName(): string { return this.library(this.settings.libraryId) },
     configured(): boolean { return !!this.libraryName && this.settings.apiKeyConfigured && !this.settings.credentialsInvalid },
     searching(): boolean { return !!this.searchRequest },
-    effectiveQuery(): string { return this.query?.trim() || (this.filters.chineseOnly ? 'language:chinese' : '') },
+    effectiveQuery(): string { return effectiveQuery(this.query, this.filters.chineseOnly) },
     canSearch(): boolean { return !!this.effectiveQuery && !this.busy && validFilters(this.filters) },
     dirtySearch(): boolean {
       return this.effectiveQuery !== this.currentQuery || this.sort !== this.currentSort || JSON.stringify(this.filters) !== JSON.stringify(this.currentFilters)
@@ -338,6 +340,7 @@ export default Vue.extend({
       if (++ticks % 5 === 0 && (this.activeCount || this.tab === 2)) this.refresh()
     }, 1000)
     await this.refresh()
+    this.labels.load(this.$http, this.examples.flatMap(s => parts(s)))
     this.restoreSearch()
     this.fromRoute()
   },
@@ -401,6 +404,7 @@ export default Vue.extend({
         })
         this.settings = data.settings
         this.batches = data.batches
+        if (changed) this.labels.load(this.$http, this.batches.flatMap(b => parts(b.query)))
         this.loaded = true
         if (switched) {
           this.stopSearch()
@@ -428,7 +432,10 @@ export default Vue.extend({
       this.loadingPlans = true
       try {
         const {data} = await this.$http.get<IntakePlan[]>(intakeApi + '/plans')
-        if (library === this.settings.libraryId) this.plans = data
+        if (library === this.settings.libraryId) {
+          this.plans = data
+          this.labels.load(this.$http, data.flatMap(p => [...parts(p.query), ...parts(p.filters.excludeTags, true)]))
+        }
       } catch (e) { this.error = message(e) } finally { this.loadingPlans = false }
     },
     async changePlan(change: () => Promise<unknown>, deletedId?: string) {
@@ -457,12 +464,27 @@ export default Vue.extend({
       this.tab = 1
       this.search(1, true)
     },
+    hasChinese,
+    updateQuery(value: string) {
+      this.filters.chineseOnly = syncChinese(this.query, value, this.filters.chineseOnly)
+      this.query = value
+    },
+    setChinese(on: boolean) {
+      (this.$refs.terms as SearchEditor).setChinese(on)
+      this.filters.chineseOnly = on
+    },
+    async prepareSearch(transfer: boolean) {
+      if (!this.canSearch) return
+      if (!await (this.$refs.terms as TermEditor).commit() || !await (this.$refs.filters as TermEditor).commit()) return
+      await this.$nextTick()
+      if (transfer) this.useSearch()
+      else this.search(1, true)
+    },
     addFilter(tag: IntakeTag) {
-      const term = tag.type === 'artist' ? artistQuery(tag.raw) : 'tag:"' + tag.raw.replace(/["\\]/g, ' ').trim() + '"'
-      const query = this.query?.trim() || ''
-      if (!query.includes(term)) this.query = [query, term].filter(Boolean).join(' ')
+      this.labels.remember(tag)
+      this.updateQuery(join(append(parts(this.query), tag)))
       this.detailOpen = false
-      this.$nextTick(() => (this.$refs.searchBar as HTMLElement).scrollIntoView?.({block: 'start'}))
+      this.$nextTick(() => (this.$refs.searchBar as HTMLElement | undefined)?.scrollIntoView?.({block: 'start'}))
     },
     openSettings() {
       this.draft = {...this.settings}
@@ -536,7 +558,7 @@ export default Vue.extend({
       this.scanned = 0
       this.retryAt = 0
       this.error = ''
-      if (!fresh && page !== this.page) (this.$refs.searchBar as HTMLElement).scrollIntoView?.({block: 'start'})
+      if (!fresh && page !== this.page) (this.$refs.searchBar as HTMLElement | undefined)?.scrollIntoView?.({block: 'start'})
       try {
         const data = await this.loadPage(query, sort, filters, page, fresh, signal)
         if (!data || signal.aborted) return
@@ -668,7 +690,7 @@ export default Vue.extend({
 .quick { scroll-margin-top: 88px; overflow-wrap: anywhere; }
 .selection.fixed { position: sticky; top: 72px; z-index: 3; box-shadow: 0 5px 5px -5px rgba(0,0,0,.24); }
 .results.grid { grid-template-columns: repeat(auto-fill,minmax(min(100%,178px),1fr)); gap: 12px; }
-.search-bar { display: grid; grid-template-columns: minmax(0, 1fr) 120px auto; gap: 12px; scroll-margin-top: 80px; }
+.search-bar { display: grid; align-items: start; grid-template-columns: minmax(0, 1fr) 120px auto; gap: 12px; scroll-margin-top: 80px; }
 .actions { gap: 10px 16px; }
 .results { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 410px), 1fr)); gap: 16px; }
 .loading { opacity: .55; pointer-events: none; }
@@ -683,7 +705,8 @@ export default Vue.extend({
   .selection.fixed .text-caption { display: none; }
   .results.grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
   .search-bar { grid-template-columns: minmax(0, 1fr) auto; gap: 10px; }
-  .search-bar > :first-child { grid-column: 1 / -1; }
+  .search-bar > :nth-child(2) { grid-row: 2; grid-column: 1 / -1; }
+  .search-bar button[type="submit"] { grid-row: 1; grid-column: 2; min-width: 44px; padding: 0 10px; }
   .actions { gap: 8px; }
   .results { gap: 10px; }
   .empty { padding: 36px 0; }

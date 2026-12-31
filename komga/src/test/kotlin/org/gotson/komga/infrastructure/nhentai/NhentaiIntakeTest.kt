@@ -125,9 +125,36 @@ class NhentaiIntakeTest(
   @Test
   @WithMockUser
   fun `regular user cannot access settings search or covers`() {
-    listOf("settings", "search?query=art", "galleries/1/cover", "batches", "authors?bookId=1").forEach {
+    listOf("settings", "suggestions?query=test", "search?query=art", "galleries/1/cover", "batches", "authors?bookId=1").forEach {
       mvc.get("/api/v1/nhentai/$it").andExpect { status { isForbidden() } }
     }
+  }
+
+  @Test
+  @WithMockUser(roles = ["ADMIN"])
+  fun `local tag completion and saved labels work without external credentials`() {
+    val api = "/api/v1/nhentai"
+    mvc.get("$api/suggestions?query=眼镜&type=tag").andExpect {
+      status { isOk() }
+      jsonPath("$[0].raw") { value("glasses") }
+      jsonPath("$[0].type") { value("tag") }
+    }
+    mvc.get("$api/suggestions?query=gla&type=tag").andExpect {
+      status { isOk() }
+      jsonPath("$.length()") { value(org.hamcrest.Matchers.lessThanOrEqualTo(20)) }
+    }
+    mvc.get("$api/suggestions?type=unknown").andExpect { status { isBadRequest() } }
+    mvc
+      .post("$api/labels") {
+        contentType = org.springframework.http.MediaType.APPLICATION_JSON
+        content = """[{"type":"tag","raw":"full color"},{"type":"language","raw":"chinese"},{"type":"artist","raw":"unknown-original-name"}]"""
+      }.andExpect {
+        status { isOk() }
+        jsonPath("$[0].label") { value("全彩") }
+        jsonPath("$[1].label") { value("中文") }
+        jsonPath("$[2].label") { value("unknown-original-name") }
+      }
+    assertThat(queue.hasWork()).isFalse()
   }
 
   @Test

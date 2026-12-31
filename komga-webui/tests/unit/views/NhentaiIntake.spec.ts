@@ -20,7 +20,7 @@ function mountIntake(request: jest.Mock, post = jest.fn(), plans: any[] = []) {
     return request(path, params)
   }
   return shallowMount(Intake, {
-    mocks: {$http: {get, post}, $route: {query: {}}, $store: {getters: {getLibraries: [library]}}, $vuetify: {breakpoint: {xs: false}}},
+    mocks: {$http: {get, post: (path: string, ...args: any[]) => path.endsWith('/labels') ? Promise.resolve({data: []}) : post(path, ...args)}, $route: {query: {}}, $store: {getters: {getLibraries: [library]}}, $vuetify: {breakpoint: {xs: false}}},
   })
 }
 
